@@ -8,7 +8,8 @@ gitformat-chunk - Chunk-based file formats
 SYNOPSIS
 --------
 
-Used by linkgit:gitformat-commit-graph[5] and the "MIDX" format (see
+Used by linkgit:gitformat-commit-graph[5], its ancestry store (see
+linkgit:gitformat-commit-graph-ancestry[5]), and the "MIDX" format (see
 the pack format documentation in linkgit:gitformat-pack[5]).
 
 DESCRIPTION

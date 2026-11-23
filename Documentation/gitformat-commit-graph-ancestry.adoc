@@ -1,0 +1,542 @@
+gitformat-commit-graph-ancestry(5)
+==================================
+
+NAME
+----
+gitformat-commit-graph-ancestry - Git commit-graph ancestry store format
+
+SYNOPSIS
+--------
+[verse]
+$GIT_DIR/objects/info/commit-graphs/graph-{hash}.ancestry
+
+DESCRIPTION
+-----------
+
+The commit-graph ancestry store persists, per commit in the commit-graph:
+
+- `count[c] = |anc(c)|`: the number of commits reachable from `c`,
+  inclusive of `c` itself.
+
+- The commit's chain in a chain cover of the graph (a decomposition into
+  vertex-disjoint chains of commits, each an ancestor of the next, but
+  not necessarily a direct parent), and its 1-based position within that
+  chain. Readers are exact for any chain cover; writers aim for one that
+  is narrow for the commits queried most, such as those reachable from
+  HEAD.
+
+- Enough periodically-pinned ancestry vectors and merge-deltas to
+  reconstruct, for any commit, the highest position it reaches on every
+  chain (its "ancestry vector") without a walk.
+
+Together these answer ancestry queries -- ahead/behind counts, commit
+counts, common-ancestor counts via the identity
+`|anc(a) & anc(b)| = sum over chains of min(latest(a, k), latest(b, k))`,
+merge bases, and reachability from a set of commits -- in time bounded
+by the cover's width (at best the repository's branch concurrency) and
+the checkpoint spacing, not by the depth of history.
+
+The store is a chain of ancestry files alongside the graph's own chain.
+Each file covers the commits from the top of the store below it up to
+the top of one commit-graph layer, which spans several graph layers
+when a layer was written without a store or a store below it is
+rebuilt. The file is keyed to the checksum of that top layer, which is
+also in its name, so any rewrite of the layer orphans it.
+
+Git currently writes only files that cover every graph layer up to
+their own, with a base commit count of zero, and reads no others.
+
+All multi-byte numbers are in network byte order unless stated
+otherwise. The payload encodings below use "varint" for the variable
+width encoding of OFS_DELTA offsets in packfiles (see
+linkgit:gitformat-pack[5]): a value is stored in 7-bit groups, most
+significant first, every byte but the last with its high bit set, and
+each group after the first adds one before shifting. It reads as:
+
+----
+c = next byte; v = c & 0x7f
+while (c & 0x80):
+	c = next byte; v = ((v + 1) << 7) | (c & 0x7f)
+----
+
+Every varint value in this format is less than 2^32.
+
+A commit's global position is its position in the whole commit-graph
+chain: the number of commits in all graph layers below its own plus its
+index in its layer's OID Lookup chunk (see
+linkgit:gitformat-commit-graph[5]). "Graph order" is the order of
+global positions. Walk indexes, ancestor counts, chain IDs, and chain
+positions are global too: none restarts in a file above another.
+
+== Terms
+
+file::
+	One ancestry file. It covers the commits of one or more consecutive
+	commit-graph layers; "the files below" are those it is built on.
+
+graph layer::
+	One file of the commit-graph chain (see
+	linkgit:gitformat-commit-graph[5]).
+
+chain::
+	A chain of the cover: commits each an ancestor of the next, but not
+	necessarily a direct parent, numbered 1, 2, ... from the oldest (the
+	tail). Every commit is on exactly one chain, at its chain position.
+
+ancestry vector::
+	For a commit `c` and each chain `k` that `c` reaches,
+	`latest(c, k)`: the highest position on `k` among the ancestors of
+	`c`, including `c` itself. The ancestors of `c` on `k` are exactly
+	the positions `1..latest(c, k)`.
+
+walk parent::
+	The parent of a commit that a reconstruction walk follows; any
+	parent in the commit graph.
+
+reconstruction walk::
+	Following walk parents from a commit to recover its ancestry
+	vector, see <<reconstruction>>. "The walk" without qualification,
+	in "the walk answers instead", means the history walk that Git does
+	without the store.
+
+path, path end::
+	The commits of a file in walk order form paths, each a sequence of
+	walk parents; a path end is the last commit of a path, whose walk
+	parent is a root marker or lies outside the path.
+
+checkpoint::
+	A commit whose whole ancestry vector is stored, as a full record or
+	as a delta against an earlier checkpoint.
+
+merge-delta::
+	For a merge, the chains its other parents raise above its walk
+	parent, with the raised values.
+
+== Overview by example
+
+Five commits, where `C` forks off `A` and `D` merges `B` and `C`, with
+one of the covers a writer may choose:
+
+----
+chain 0:   A ── B ── D ── E        A = 0:1, B = 0:2, D = 0:3, E = 0:4
+            \       /
+chain 1:     C ────'               C = 1:1
+----
+
+The ancestry vectors, written as `chain:latest`, and the ancestor
+counts are:
+
+----
+A {0:1}        count 1
+B {0:2}        count 2
+C {0:1, 1:1}   count 2
+D {0:3, 1:1}   count 4
+E {0:4, 1:1}   count 5
+----
+
+The file stores each commit's chain and chain position and its count.
+`D`'s parents have as many ancestors each, so its walk parent is its
+first parent `B`, and the file stores the merge-delta `{1:1}` that `C`
+adds. With a small checkpoint spacing, it might also hold `D`'s whole
+vector as a checkpoint. The reconstruction walk from `E` gathers `0:4`
+from `E`, then `D`'s own `0:3` and its merge-delta `{1:1}`, then `B`
+and the root `A`, and folds them by elementwise maximum into
+`{0:4, 1:1}`; with the checkpoint at `D`, it would stop there.
+
+The ancestors that `E` and `C` share are the per-chain minima,
+`min(4, 1) + min(1, 1) = 2`, so `E` is 5 - 2 = 3 commits ahead of `C`
+and 2 - 2 = 0 behind it. The commits at those minima, position 1 on
+chain 0 (`A`) and position 1 on chain 1 (`C`), are the candidates for
+merge bases; `C` reaches `A`, so the only merge base is `C`.
+
+== Commit-graph ancestry files have the following format:
+
+As in the commit-graph file, the body is organized into "chunks" with a
+lookup table at the beginning, so that later versions can add data that
+older readers skip.
+
+=== HEADER (8 bytes):
+
+  4-byte signature:
+      The signature is: {'C', 'G', 'A', 'N'}
+
+  1-byte version number:
+      Currently, the only valid version is 1. Readers decline other
+      versions.
+
+  1-byte hash version:
+      As in the commit-graph file (1 = SHA-1, 2 = SHA-256). We infer the
+      hash length (H) from this value. It must match the repository's
+      hash function.
+
+  1-byte number (C) of "chunks"
+
+  1-byte reserved (must be zero; readers decline other values)
+
+=== CHUNK LOOKUP:
+
+  (C + 1) * 12 bytes listing the table of contents for the chunks:
+      First 4 bytes describe the chunk id. Value 0 is a terminating label.
+      Other 8 bytes provide the byte-offset in current file for chunk to
+      start. Chunks are ordered contiguously in the file, so a chunk's
+      length is the next chunk's offset minus its own, and the
+      terminating label's offset is where the trailer starts. Each chunk
+      ID appears at most once.
+
+  The CHUNK LOOKUP matches the table of contents from
+  the chunk-based file format, see linkgit:gitformat-chunk[5].
+
+  The remaining data in the body is described one chunk at a time, and
+  these chunks may be given in any order. Chunks are required unless
+  otherwise specified, and readers ignore chunks they do not know, so a
+  later version may add a chunk only if readers that ignore it still
+  answer every query exactly. The number of entries in each table
+  follows from its chunk's length. The end offsets of the index chunks
+  are 32-bit, so no Full Checkpoint, Delta Checkpoint, or Merge-Delta
+  Data chunk exceeds 4 GiB; writers decline larger stores.
+
+=== CHUNK DATA:
+
+==== Layer (ID: {'L', 'A', 'Y', 'R'}) (H + 16 bytes)
+
+  H-byte layer OID:
+      The checksum of the commit-graph layer at the top of the commits
+      this file covers; must match the file name and that graph layer
+      (the staleness key).
+
+  4-byte number of commits (N) covered by this file, at least 1
+
+  4-byte base commit count:
+      The number of commits the files below cover; the global position
+      at which this file's positions begin. Zero for the base layer.
+
+  4-byte checkpoint spacing (K):
+      The spacing the writer kept: within this file, a walk reaches a
+      checkpoint or a root within at most K walk-parent steps, and a walk
+      that reaches the file below continues there. Writers may place
+      checkpoints more densely, and a file whose walk paths are all
+      shorter than K has none. Readers bound walks by the number of
+      commits, not by K, which is informational. Zero only in a file
+      without checkpoints.
+
+  1-byte position bits (PB), 4 to 32:
+      The number of bits of every global position, walk index, and
+      ancestor count in the Walk, Jump, Counts, and Chain Positions
+      chunks. Writers choose the fewest bits, but at least 4, that
+      hold the number of commits in all layers up to this one while
+      leaving the all-ones value free, so that total + 1 < 2^PB.
+      Readers accept any width in range that holds the values.
+
+  1-byte Chain entry bits (CB), at most 57, so that an entry is read
+      with one 64-bit load whatever its alignment
+
+  1-byte chain position bits (CPB), 1 to 29, so that a chain position
+      and the walk flags fit in 32 bits:
+      The number of bits of the chain position in a Chain entry; CB
+      must exceed CPB + 3, and CB - CPB - 3, the bits of the chain ID,
+      must not exceed 32, as chain IDs are 32-bit. Writers choose the
+      fewest bits that hold the highest chain position in this file, so
+      the files of one chain may differ.
+
+  1-byte reserved (must be zero; readers decline other values)
+
+The Walk, Chain, Jump, Counts, and Chain Positions chunks are bit-packed:
+entry `i` of a chunk of B-bit entries occupies bits `[B * i,
+B * (i + 1))`, counted from the most significant bit of the chunk's
+first byte, and the last byte is padded with zero bits.
+
+==== Base Layer (ID: {'A', 'B', 'A', 'S'}) (2 * H bytes) [Optional]
+
+  H-byte base layer OID: the layer OID of the ancestry file below,
+      which is the graph layer immediately below this file's commits.
+
+  H-byte base store checksum:
+      The trailing checksum of the base layer's ancestry file at build
+      time. A chain cover is not a function of the graph -- the same
+      graph layer can carry two different covers -- so chaining is
+      content-keyed: a rebuilt base store no longer matches and every
+      layer above it is rejected.
+
+  Present if and only if the base commit count is non-zero.
+
+==== Walk (ID: {'W', 'A', 'L', 'K'}) (ceil(N * PB / 8) bytes)
+
+  PB-bit global walk index of each of this layer's commits, in graph
+  order.
+
+Reconstruction walks follow each commit's walk parent, which must be
+one of its parents in the commit graph, in this file or one below.
+Writers should choose the parent with the most ancestors, and the first
+parent on ties. A
+merge's delta then holds only what its other parents add beyond the
+most complete one, which is little for a merge of the main line into a
+side branch. Readers accept any parent.
+
+Each layer orders its commits for reconstruction walks, so that a walk
+reads consecutive entries instead of one scattered entry per step. The
+walk-parent edges among a layer's commits form a forest. Each path is
+laid out contiguously, child before walk parent, and ends at a commit
+whose walk parent is a root marker or lies outside the path; writers
+should let each commit continue the path of its child with the most
+walk-parent descendants. A
+walk therefore only leaves a path at its end, and changes paths
+O(log N) times. Walk indexes are a permutation of the layer's
+global positions `[base, base + N)`.
+
+==== Chain (ID: {'C', 'H', 'A', 'N'}) (ceil(N * CB / 8) bytes)
+
+Each entry, in walk order, packs three fields, from the most
+significant bit down:
+
+  Chain ID (the remaining high bits): chain IDs are dense, and a layer
+      numbers the chains it creates after those of the layers below, so
+      IDs never change as layers are appended. The order among a layer's
+      created chains is the writer's choice. Numbering them in generation
+      order of their oldest commits (tails) keeps the key gaps in payloads
+      small, as payloads mostly name recently created chains.
+
+  Chain position (CPB bits): 1 at the tail, increasing toward the tip.
+
+  Walk flags (3 bits): The highest marks a path end, whose walk parent
+      (if any) is found in the Jump chunk; any other commit's walk
+      parent is the next entry. The middle one marks a commit with a
+      merge-delta, and the lowest one a commit with a checkpoint in
+      either checkpoint index.
+
+Entry `i` describes global walk index `base + i`. Chain IDs, like all
+walk indexes in the Jump, checkpoint, and merge-delta chunks, are
+global.
+
+==== Jump (ID: {'J', 'U', 'M', 'P'}) (ceil(NJ * 2 * PB / 8) bytes)
+
+  PB-bit global walk index of a path end in this layer
+  PB-bit global walk index of its walk parent, or all ones for a
+      root. A walk parent in a lower layer is found there.
+
+  Sorted by walk index. Every path end has exactly one entry, and no
+  other commit has one; the last entry of the Chain chunk is a path end,
+  so that walks leave a layer only through this chunk. Readers check
+  the last entries of both chunks.
+  As PB is at least 4, the padding is shorter than an entry, so NJ is
+  the chunk length in bits divided by 2 * PB, rounded down.
+
+==== Full Checkpoint Index (ID: {'F', 'C', 'K', 'I'}) (NF * 8 bytes)
+
+  4-byte global walk index
+  4-byte end offset of the entry's record, relative to the start of the
+      Full Checkpoint Data chunk. Each record starts where the previous
+      one ends, and the first at offset zero, so the last end offset is
+      the length of that chunk.
+
+  Sorted by walk index.
+
+==== Full Checkpoint Data (ID: {'F', 'C', 'K', 'D'})
+
+  NF records, in index order:
+
+    4-byte entry count
+    payload
+
+  payload := count x (key-gap varint, value varint)
+      where key_0 = gap_0 and key_i = key_{i-1} + gap_i + 1. Keys
+      (chain IDs) are strictly ascending and must not exceed 2^32 - 1;
+      values are chain positions, at least 1.
+
+  Each record holds exactly `count` pairs and ends exactly at its end
+  offset. A checkpoint holds its commit's whole vector, including the
+  commit's own chain position.
+
+==== Delta Checkpoint Index (ID: {'D', 'C', 'K', 'I'}) (NDC * 8 bytes) [Optional]
+
+  Laid out like the Full Checkpoint Index, over the Delta Checkpoint
+  Data chunk. Present if and only if that chunk is.
+
+==== Delta Checkpoint Data (ID: {'D', 'C', 'K', 'D'}) [Optional]
+
+  NDC records, in index order:
+
+    4-byte changed-entry count
+    4-byte global walk index of the predecessor:
+        The checkpoint, in this file or in a file below it, this entry
+        deltas against: a checkpoint of an ancestor along the walk-parent
+        chain, full or delta (writers use the nearest one). The
+        predecessor graph must be a forest rooted at full checkpoints;
+        readers give up on a chain of predecessors longer than the number
+        of checkpoints in this file and the files below.
+    payload of the entries added or raised relative to the
+        predecessor's materialized vector
+
+Consecutive checkpoints along a walk-parent chain typically differ in
+very few entries, so delta checkpoints remove most of the checkpoint
+size; a full checkpoint is kept periodically along each such chain to
+bound materialization.
+
+A merge that is a checkpoint has no merge-delta, as its checkpoint holds
+its vector, so readers must read the delta checkpoint chunks when they
+are present.
+
+==== Merge-Delta Index (ID: {'M', 'D', 'L', 'I'}) (ND * 8 bytes)
+
+  4-byte global walk index (a merge in this layer)
+  4-byte end offset of the entry's payload, relative to the start of
+      the Merge-Delta Data chunk, as in the Full Checkpoint Index.
+
+  Sorted by walk index.
+
+==== Merge-Delta Data (ID: {'M', 'D', 'L', 'D'})
+
+Each payload has the same varint encoding as a checkpoint payload, but
+no count, and its pairs fill its span exactly: the chains a merge's
+other parents raised above its walk parent, with the raised values.
+The merge's own chain is left out, as
+its position comes from the Chain chunk, like any commit's. A merge
+whose other parents raise nothing has no entry.
+
+==== Counts (ID: {'C', 'N', 'T', 'S'}) (ceil(N * PB / 8) bytes)
+
+  PB-bit ancestor count: |anc(c)|, inclusive.
+
+Entry `s` holds the count of the commit at slot `s` of the chain runs
+that the Extended Chains and Created Chains chunks lay out below, so the
+counts along a chain are adjacent. A commit's count is found through its
+Walk and Chain entries and the run holding it.
+
+==== Extended Chains (ID: {'C', 'E', 'X', 'T'}) (NE * 12 bytes)
+
+  4-byte chain ID: a chain created below, so less than B (see Created
+      Chains)
+  4-byte lo: the first chain position this layer holds on that chain,
+      one past the highest position the files below hold on it
+  4-byte end slot of the chain's run in the Chain Positions chunk
+
+  Sorted by chain ID.
+
+==== Created Chains (ID: {'C', 'C', 'R', 'E'}) (NC * 4 bytes)
+
+  4-byte end slot of the chain's run in the Chain Positions chunk
+
+The chains created in a layer have the IDs following those created in
+all layers below, so entry `i` describes chain `B + i`, where `B` is
+the number of chains created below, the number of Created Chains
+entries of all files below; its run starts at chain position
+1. Runs are laid out in the order of these two chunks, each starting
+at the previous run's end slot, the first at slot zero; no run is
+empty, and the last ends at slot N.
+
+==== Chain Positions (ID: {'C', 'P', 'O', 'S'}) (ceil(N * PB / 8) bytes)
+
+  PB-bit global commit position: the commit at chain position
+      `lo + i` of a run is at slot `start + i`.
+
+Chain extension is append-only, so the chain positions one layer holds
+on one chain form a contiguous run, and (chain, position) resolves to a
+commit in O(1) per layer for chains the layer created, and in
+O(log NE) for chains it extends. Merge bases are found this way.
+
+=== TRAILER:
+
+  H-byte checksum of all of the above.
+
+== Extending the format
+
+Later versions may add chunks that readers which ignore them still
+answer exactly with. Per-commit data goes into new chunks keyed by walk
+index or global position, as all three walk flags are taken. The Layer
+chunk has a fixed size, and readers decline any other, so per-file data
+goes into new chunks, too. The reserved header byte works as a byte of
+incompatible features: readers decline files that set it. Writers may
+place checkpoints more densely than K without any change.
+
+== Validity
+
+A valid file satisfies every rule given with its chunks. Readers check
+some of them, as below, and the walk answers wherever they decline;
+they trust the others.
+
+Readers decline a file, and every file above it, when it breaks one of
+these:
+
+- the header, the chunk table, the Layer chunk, and the field widths;
+- the size of every chunk, the presence of the Base Layer chunk, and
+  the last end offset of each index against its data chunk;
+- a nonzero K when there are checkpoints;
+- the last Chain entry is a path end, and the last Jump entry is that
+  entry's;
+- the files of a chain abut, each covers at least one commit, the top
+  one covers the whole commit graph, and each file's base store
+  checksum matches the file below.
+
+Readers decline a query when the data it reads breaks one of these:
+
+- records and payloads hold exactly their count of well-formed pairs,
+  with ascending keys, and end at their end offset;
+- a walk or delta-hop chain stays within the commits, checkpoints, and
+  payload bytes of the files it passes, and every walk index it meets
+  lies in a file;
+- a commit flagged as a checkpoint has a record.
+
+Readers trust these, which `git commit-graph verify --ancestry`
+checks, the last two only in its deep mode:
+
+- A commit's checkpoint walk flag is set if and only if its walk index
+  is in the Full or Delta Checkpoint Index, and its merge-delta flag if
+  and only if its walk index is in the Merge-Delta Index. No walk index
+  is in both checkpoint indexes, and a checkpoint has no merge-delta.
+
+- Index entries are strictly ascending by walk index, and their end
+  offsets never decrease.
+
+- The Walk chunk is a permutation of `[base, base + N)`, and every
+  commit's walk link, the next entry or its Jump entry, leads to one of
+  its parents in the commit graph, so that walk-parent links have no
+  cycles.
+
+- Payload keys name chains created in this file or below, values are
+  at least 1, and the ancestor counts are in range.
+
+- Every chain is a sequence of commits each an ancestor of the next.
+
+- Every commit's reconstructed vector sums to its count, and is the
+  elementwise maximum of its parents' vectors and its own chain
+  position.
+
+Nothing checks these yet:
+
+- Walks reach a checkpoint, a root, or the file below within K steps.
+  A file that breaks this answers slowly, but exactly.
+
+- Only path ends have Jump entries. Readers ignore the others.
+
+- The Base Layer chunk names the graph layer immediately below. Readers
+  find the file below by that name, and check that the files abut and
+  that its checksum matches.
+
+- The Extended Chains entries name chains created below, with the
+  right `lo`. A file that breaks this may answer wrongly.
+
+The store accompanies only commit-graphs with corrected commit dates
+(see linkgit:gitformat-commit-graph[5]); writers build none for a graph
+without them. Readers need generation numbers only, so a graph layer
+without corrected commit dates written on top of the store leaves the
+store serving the commits it covers.
+
+[[reconstruction]]
+== Reconstruction
+
+The ancestry vector of a commit is recovered by following walk parents
+from the commit's walk index, gathering each passed commit's
+contribution (its own chain position, plus its stored merge-delta if it
+is a merge), until a checkpoint or a root is reached, which takes at
+most K steps within each file the walk passes. A checkpoint is
+materialized (following delta predecessors to a full checkpoint and
+applying the accumulated changes); as it holds its commit's whole
+vector, the walk adds neither that commit's position nor its
+merge-delta. A root contributes only its own chain position, 1, so
+writers need not make roots checkpoints. The gathered contributions are
+then folded in by elementwise maximum. Reachability grows monotonically
+along parent edges, which makes the fold order-independent and the
+result exact for any valid cover.
+
+GIT
+---
+Part of the linkgit:git[1] suite
