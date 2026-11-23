@@ -31,6 +31,8 @@ struct string_list;
 
 char *get_commit_graph_filename(struct odb_source *source);
 char *get_commit_graph_chain_filename(struct odb_source *source);
+char *get_split_graph_filename_ext(struct odb_source *source,
+				   const char *oid_hex, const char *ext);
 int open_commit_graph(const char *graph_file, int *fd, struct stat *st);
 int open_commit_graph_chain(const char *chain_file, int *fd, struct stat *st,
 			    const struct git_hash_algo *hash_algo);
@@ -63,6 +65,14 @@ struct commit_graph *repo_find_commit_pos_in_graph(struct repository *r,
 						   uint32_t *pos);
 
 /*
+ * Set *pos to the position of the commit `id` in the graph `g`, searching the
+ * graph itself rather than any position cached for a parsed commit. Returns 1
+ * if it is in the graph, else 0.
+ */
+int search_commit_pos_in_graph(const struct object_id *id,
+			       struct commit_graph *g, uint32_t *pos);
+
+/*
  * Look up the given commit ID in the commit-graph. This will only return a
  * commit if the ID exists both in the graph and in the object database such
  * that we don't return commits whose object has been pruned. Otherwise, this
@@ -77,6 +87,20 @@ struct commit *lookup_commit_in_graph(struct repository *repo, const struct obje
  * the given commit.
  */
 void load_commit_graph_info(struct repository *r, struct commit *item);
+
+/*
+ * Read the commit date, generation, and parents' positions of the commit at
+ * position pos of g without looking it up, appending the parents to *parents
+ * (grown with ALLOC_GROW) unless parents is NULL. Returns -1, without
+ * reporting, when the extra edges are out of bounds.
+ */
+int load_commit_graph_entry(struct commit_graph *g, uint32_t pos,
+			    timestamp_t *date, timestamp_t *generation,
+			    uint32_t **parents, size_t *nr, size_t *alloc);
+
+/* The object ID of the commit at position pos of g. */
+void load_oid_from_graph(struct commit_graph *g, uint32_t pos,
+			 struct object_id *oid);
 
 struct tree *get_commit_tree_in_graph(struct repository *r,
 				      const struct commit *c);

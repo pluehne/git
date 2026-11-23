@@ -201,11 +201,17 @@ char *get_commit_graph_filename(struct odb_source *source)
 	return xstrfmt("%s/info/commit-graph", source->path);
 }
 
+char *get_split_graph_filename_ext(struct odb_source *source,
+				   const char *oid_hex, const char *ext)
+{
+	return xstrfmt("%s/info/commit-graphs/graph-%s.%s", source->path,
+		       oid_hex, ext);
+}
+
 static char *get_split_graph_filename(struct odb_source *source,
 				      const char *oid_hex)
 {
-	return xstrfmt("%s/info/commit-graphs/graph-%s.graph", source->path,
-		       oid_hex);
+	return get_split_graph_filename_ext(source, oid_hex, "graph");
 }
 
 char *get_commit_graph_chain_filename(struct odb_source *source)
@@ -834,9 +840,9 @@ static int bsearch_graph(struct commit_graph *g, const struct object_id *oid, ui
 			    g->chunk_oid_lookup, g->hash_algo->rawsz, pos);
 }
 
-static void load_oid_from_graph(struct commit_graph *g,
-				uint32_t pos,
-				struct object_id *oid)
+void load_oid_from_graph(struct commit_graph *g,
+			 uint32_t pos,
+			 struct object_id *oid)
 {
 	uint32_t lex_index;
 
@@ -873,28 +879,31 @@ static struct commit_list **insert_parent_or_die(struct commit_graph *g,
 	return &commit_list_insert(c, pptr)->next;
 }
 
-static void fill_commit_graph_info(struct commit *item, struct commit_graph *g, uint32_t pos)
+static const unsigned char *commit_graph_entry(struct commit_graph **g,
+					       uint32_t pos, uint32_t *lex_index)
 {
-	const unsigned char *commit_data;
-	struct commit_graph_data *graph_data;
-	uint32_t lex_index, offset_pos;
-	uint64_t date_high, date_low, offset;
+	while (pos < (*g)->num_commits_in_base)
+		*g = (*g)->base_graph;
 
-	while (pos < g->num_commits_in_base)
-		g = g->base_graph;
-
-	if (pos >= g->num_commits + g->num_commits_in_base)
+	if (pos >= (*g)->num_commits + (*g)->num_commits_in_base)
 		die(_("invalid commit position. commit-graph is likely corrupt"));
 
-	lex_index = pos - g->num_commits_in_base;
-	commit_data = g->chunk_commit_data + st_mult(graph_data_width(g->hash_algo), lex_index);
+	*lex_index = pos - (*g)->num_commits_in_base;
+	return (*g)->chunk_commit_data +
+	       st_mult(graph_data_width((*g)->hash_algo), *lex_index);
+}
 
-	graph_data = commit_graph_data_at(item);
-	graph_data->graph_pos = pos;
+static void commit_graph_entry_dates(struct commit_graph *g,
+				     const unsigned char *commit_data,
+				     uint32_t lex_index, timestamp_t *date,
+				     timestamp_t *generation)
+{
+	uint32_t offset_pos;
+	uint64_t date_high, date_low, offset;
 
 	date_high = get_be32(commit_data + g->hash_algo->rawsz + 8) & 0x3;
 	date_low = get_be32(commit_data + g->hash_algo->rawsz + 12);
-	item->date = (timestamp_t)((date_high << 32) | date_low);
+	*date = (timestamp_t)((date_high << 32) | date_low);
 
 	if (g->read_generation_data) {
 		offset = (timestamp_t)get_be32(g->chunk_generation_data + st_mult(sizeof(uint32_t), lex_index));
@@ -906,15 +915,69 @@ static void fill_commit_graph_info(struct commit *item, struct commit_graph *g, 
 			offset_pos = offset ^ CORRECTED_COMMIT_DATE_OFFSET_OVERFLOW;
 			if (g->chunk_generation_data_overflow_size / sizeof(uint64_t) <= offset_pos)
 				die(_("commit-graph overflow generation data is too small"));
-			graph_data->generation = item->date +
+			*generation = *date +
 				get_be64(g->chunk_generation_data_overflow + sizeof(uint64_t) * offset_pos);
 		} else
-			graph_data->generation = item->date + offset;
+			*generation = *date + offset;
 	} else
-		graph_data->generation = get_be32(commit_data + g->hash_algo->rawsz + 8) >> 2;
+		*generation = get_be32(commit_data + g->hash_algo->rawsz + 8) >> 2;
+}
+
+static void fill_commit_graph_info(struct commit *item, struct commit_graph *g, uint32_t pos)
+{
+	const unsigned char *commit_data;
+	struct commit_graph_data *graph_data;
+	uint32_t lex_index;
+
+	commit_data = commit_graph_entry(&g, pos, &lex_index);
+
+	graph_data = commit_graph_data_at(item);
+	graph_data->graph_pos = pos;
+	commit_graph_entry_dates(g, commit_data, lex_index, &item->date,
+				 &graph_data->generation);
 
 	if (g->topo_levels)
 		*topo_level_slab_at(g->topo_levels, item) = get_be32(commit_data + g->hash_algo->rawsz + 8) >> 2;
+}
+
+int load_commit_graph_entry(struct commit_graph *g, uint32_t pos,
+			    timestamp_t *date, timestamp_t *generation,
+			    uint32_t **parents, size_t *nr, size_t *alloc)
+{
+	const unsigned char *commit_data;
+	uint32_t lex_index, edge_value, parent_data_pos;
+
+	commit_data = commit_graph_entry(&g, pos, &lex_index);
+	commit_graph_entry_dates(g, commit_data, lex_index, date, generation);
+	if (!parents)
+		return 0;
+
+	edge_value = get_be32(commit_data + g->hash_algo->rawsz);
+	if (edge_value == GRAPH_PARENT_NONE)
+		return 0;
+	ALLOC_GROW(*parents, *nr + 1, *alloc);
+	(*parents)[(*nr)++] = edge_value;
+
+	edge_value = get_be32(commit_data + g->hash_algo->rawsz + 4);
+	if (edge_value == GRAPH_PARENT_NONE)
+		return 0;
+	if (!(edge_value & GRAPH_EXTRA_EDGES_NEEDED)) {
+		ALLOC_GROW(*parents, *nr + 1, *alloc);
+		(*parents)[(*nr)++] = edge_value;
+		return 0;
+	}
+
+	parent_data_pos = edge_value & GRAPH_EDGE_LAST_MASK;
+	do {
+		if (g->chunk_extra_edges_size / sizeof(uint32_t) <= parent_data_pos)
+			return -1;
+		edge_value = get_be32(g->chunk_extra_edges +
+				      sizeof(uint32_t) * parent_data_pos);
+		ALLOC_GROW(*parents, *nr + 1, *alloc);
+		(*parents)[(*nr)++] = edge_value & GRAPH_EDGE_LAST_MASK;
+		parent_data_pos++;
+	} while (!(edge_value & GRAPH_LAST_EDGE));
+	return 0;
 }
 
 static inline void set_commit_tree(struct commit *c, struct tree *t)
@@ -978,7 +1041,7 @@ static int fill_commit_in_graph(struct commit *item,
 	return 1;
 }
 
-static int search_commit_pos_in_graph(const struct object_id *id, struct commit_graph *g, uint32_t *pos)
+int search_commit_pos_in_graph(const struct object_id *id, struct commit_graph *g, uint32_t *pos)
 {
 	struct commit_graph *cur_g = g;
 	uint32_t lex_index;
