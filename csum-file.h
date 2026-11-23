@@ -5,6 +5,7 @@
 #include "write-or-die.h"
 
 struct progress;
+struct strbuf;
 
 /* A SHA1-protected file */
 struct hashfile {
@@ -28,6 +29,9 @@ struct hashfile {
 	 * instead only use it as a buffered write.
 	 */
 	int skip_hash;
+
+	/* If set, data is appended here instead of written to fd. */
+	struct strbuf *sink;
 };
 
 /* Checkpoint */
@@ -55,6 +59,9 @@ struct hashfd_options {
 
 	/* The length of the buffer that shall be used to read data. */
 	size_t buffer_len;
+
+	/* If set, data is appended here instead of written to fd. */
+	struct strbuf *sink;
 };
 
 struct hashfile *hashfd_ext(const struct git_hash_algo *algop,

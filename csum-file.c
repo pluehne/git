@@ -13,6 +13,7 @@
 #include "git-zlib.h"
 #include "hash.h"
 #include "progress.h"
+#include "strbuf.h"
 
 static void verify_buffer_or_die(struct hashfile *f,
 				 const void *buf,
@@ -33,7 +34,9 @@ static void flush(struct hashfile *f, const void *buf, unsigned int count)
 	if (0 <= f->check_fd && count)
 		verify_buffer_or_die(f, buf, count);
 
-	if (write_in_full(f->fd, buf, count) < 0) {
+	if (f->sink) {
+		strbuf_add(f->sink, buf, count);
+	} else if (write_in_full(f->fd, buf, count) < 0) {
 		if (errno == ENOSPC)
 			die("sha1 file '%s' write error. Out of diskspace", f->name);
 		die_errno("sha1 file '%s' write error", f->name);
@@ -166,6 +169,7 @@ struct hashfile *hashfd_ext(const struct git_hash_algo *algop,
 	f->name = name;
 	f->do_crc = 0;
 	f->skip_hash = 0;
+	f->sink = opts->sink;
 
 	f->algop = unsafe_hash_algo(algop);
 	git_hash_init(&f->ctx, f->algop);
