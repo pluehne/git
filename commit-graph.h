@@ -25,6 +25,7 @@ void git_test_write_commit_graph_or_die(struct odb_source *source);
 
 struct commit;
 struct bloom_filter_settings;
+struct commit_graph_ancestry;
 struct repository;
 struct object_database;
 struct string_list;
@@ -136,6 +137,9 @@ struct commit_graph {
 
 	struct topo_level_slab *topo_levels;
 	struct bloom_filter_settings *bloom_filter_settings;
+
+	/* The ancestry store, loaded on first use. */
+	struct commit_graph_ancestry *ancestry;
 };
 
 struct commit_graph *load_commit_graph_one_fd_st(struct odb_source *source,

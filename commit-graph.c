@@ -3020,6 +3020,7 @@ void free_commit_graph(struct commit_graph *g)
 	while (g) {
 		struct commit_graph *next = g->base_graph;
 
+		free_commit_graph_ancestry(g->ancestry);
 		if (g->data)
 			munmap((void *)g->data, g->data_len);
 		free(g->filename);

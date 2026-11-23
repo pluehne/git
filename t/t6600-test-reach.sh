@@ -191,7 +191,12 @@ test_expect_success 'setup' '
 	git -c commitGraph.generationVersion=1 commit-graph write --reachable &&
 	mv .git/objects/info/commit-graph commit-graph-no-gdat &&
 	chmod u+w commit-graph-no-gdat &&
-	git config core.commitGraph true
+	git commit-graph write --reachable --ancestry &&
+	mv .git/objects/info/commit-graph commit-graph-ancestry &&
+	chmod u+w commit-graph-ancestry &&
+	mv .git/objects/info/commit-graphs ancestry-store &&
+	git config core.commitGraph true &&
+	git config commitGraph.readAncestry true
 '
 
 run_all_modes () {
@@ -199,11 +204,15 @@ run_all_modes () {
 	test_when_finished rm -rf "$graph" "${graph}s" &&
 	rm -f trace-mode-*.txt &&
 
-	for mode in none full half no-gdat
+	for mode in none full half no-gdat ancestry
 	do
 		rm -rf "$graph" "${graph}s" &&
 		cp "commit-graph-${mode}" "$graph" 2>/dev/null ||
 		true &&
+		if test "$mode" = ancestry
+		then
+			cp -R ancestry-store "${graph}s"
+		fi &&
 		GIT_TRACE2_EVENT="$(pwd)/trace-mode-${mode}.txt" \
 			"$@" <input >actual &&
 		test_cmp expect actual || return 1
@@ -212,6 +221,17 @@ run_all_modes () {
 
 test_all_modes () {
 	run_all_modes test-tool reach "$@"
+}
+
+# Like run_all_modes, and require that the ancestry store answered in the
+# ancestry mode.
+run_served_modes () {
+	run_all_modes "$@" &&
+	grep "\"served\":[1-9]" trace-mode-ancestry.txt >/dev/null
+}
+
+test_served_modes () {
+	run_served_modes test-tool reach "$@"
 }
 
 test_paint_down_steps () {
@@ -365,7 +385,7 @@ test_expect_success 'get_merge_bases_many:pending-stale' '
 		echo "get_merge_bases_many(A,X):" &&
 		git rev-parse ps-B
 	} >expect &&
-	test_all_modes get_merge_bases_many &&
+	test_served_modes get_merge_bases_many &&
 	test_paint_down_steps 5 5 5 5
 '
 
@@ -380,7 +400,7 @@ test_expect_success 'get_merge_bases_many:infinity-both-sides' '
 		echo "get_merge_bases_many(A,X):" &&
 		git rev-parse pi-B
 	} >expect &&
-	test_all_modes get_merge_bases_many &&
+	test_served_modes get_merge_bases_many &&
 	test_paint_down_steps 5 4 5 4
 '
 
@@ -413,7 +433,7 @@ test_expect_success 'get_merge_bases_many:mixed-finite-infinity' '
 test_expect_success 'merge-base --all commit-walk steps' '
 	>input &&
 	git rev-parse commit-9-1 >expect &&
-	run_all_modes git merge-base --all commit-9-9 commit-9-1 &&
+	run_served_modes git merge-base --all commit-9-9 commit-9-1 &&
 	test_paint_down_steps 81 9 57 37
 '
 
@@ -422,7 +442,7 @@ test_expect_success 'merge-base --all with clock skew (side-exhaustion)' '
 	# when commits have non-monotonic commit dates.
 	>input &&
 	git rev-parse se-D >expect &&
-	run_all_modes git merge-base --all se-A se-B &&
+	run_served_modes git merge-base --all se-A se-B &&
 	test_paint_down_steps 6 4 6 4
 '
 
@@ -432,7 +452,7 @@ test_expect_success 'merge-base --all with clock skew and redundant ancestor (si
 	# ancestor to be visited first.
 	>input &&
 	git rev-parse se2-MB1 >expect &&
-	run_all_modes git merge-base --all se2-A se2-B &&
+	run_served_modes git merge-base --all se2-A se2-B &&
 	test_paint_down_steps 8 6 8 6
 '
 

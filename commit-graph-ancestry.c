@@ -4,6 +4,8 @@
 #include "gettext.h"
 #include "hash.h"
 #include "hex.h"
+#include "json-writer.h"
+#include "commit.h"
 #include "object.h"
 #include "commit-graph.h"
 #include "commit-graph-ancestry.h"
@@ -14,6 +16,7 @@
 #include "trace2.h"
 #include "varint.h"
 #include "chunk-format.h"
+#include "repo-settings.h"
 #include "repository.h"
 #include "strbuf.h"
 
@@ -163,6 +166,31 @@ void ancestry_vec_max_into(struct ancestry_vec *dst,
 		}
 	}
 	dst->nr += extra;
+}
+
+/*
+ * Set *pos to c's graph position. Returns 0 when the store does not cover c,
+ * as for the commits of layers written on top of it. A parsed
+ * commit not from the graph has COMMIT_NOT_FROM_GRAPH, beyond every store.
+ */
+static int ancestry_covers(const struct commit_graph_ancestry *store,
+			   struct commit *c, uint32_t *pos)
+{
+	*pos = commit_graph_position(c);
+	return *pos < store->num_commits;
+}
+
+/* The commit at `pos`, or NULL when the store does not cover it. */
+static struct commit *ancestry_commit_at(
+	struct repository *r, const struct commit_graph_ancestry *store,
+	uint32_t pos)
+{
+	struct object_id oid;
+
+	if (pos >= store->num_commits)
+		return NULL;
+	load_oid_from_graph(r->objects->commit_graph, pos, &oid);
+	return lookup_commit(r, &oid);
 }
 
 /* The walk index of `pos`, or NONE when out of range. */
@@ -616,6 +644,95 @@ struct commit_graph_ancestry *open_commit_graph_ancestry(
 	return NULL;
 }
 
+/*
+ * Like the Bloom filter statistics in revision.c, readers count the queries
+ * they serve or decline and the work it took, and report them once at exit.
+ */
+static struct ancestry_statistics {
+	intmax_t served, declined;
+	intmax_t merge_base;
+	intmax_t reconstruct_steps, reconstruct_pairs;
+} ancestry_stats;
+static int ancestry_stats_registered;
+
+static void trace2_ancestry_statistics_atexit(void)
+{
+	struct json_writer jw = JSON_WRITER_INIT;
+
+	jw_object_begin(&jw, 0);
+	jw_object_intmax(&jw, "served", ancestry_stats.served);
+	jw_object_intmax(&jw, "declined", ancestry_stats.declined);
+	jw_object_intmax(&jw, "merge_base", ancestry_stats.merge_base);
+	jw_object_intmax(&jw, "reconstruct_steps",
+			 ancestry_stats.reconstruct_steps);
+	jw_object_intmax(&jw, "reconstruct_pairs",
+			 ancestry_stats.reconstruct_pairs);
+	jw_end(&jw);
+
+	trace2_data_json("ancestry", NULL, "statistics", &jw);
+
+	jw_release(&jw);
+}
+
+/* Count a query the store answered. */
+static void ancestry_served(intmax_t *kind)
+{
+	ancestry_stats.served++;
+	(*kind)++;
+}
+
+/* Count a query the store declined, and trace why. */
+static void ancestry_declined(struct repository *r, const char *op,
+			      const char *reason)
+{
+	ancestry_stats.declined++;
+	trace2_data_string("ancestry", r, op, reason);
+}
+
+int commit_graph_ancestry_enabled(struct repository *r)
+{
+	/* Reads depend on commitGraph.readAncestry alone; check it first. */
+	prepare_repo_settings(r);
+	return r->settings.commit_graph_read_ancestry &&
+	       generation_numbers_enabled(r);
+}
+
+/*
+ * The ancestry store of the repository's commit graph, loaded once, or NULL
+ * when it is absent, stale, or corrupt.
+ */
+static struct commit_graph_ancestry *
+prepare_ancestry_store(struct repository *r)
+{
+	struct commit_graph *g;
+	struct commit_graph_ancestry *store;
+
+	if (!commit_graph_ancestry_enabled(r))
+		return NULL;
+	g = r->objects->commit_graph;
+
+	if (trace2_is_enabled() && !ancestry_stats_registered) {
+		atexit(trace2_ancestry_statistics_atexit);
+		ancestry_stats_registered = 1;
+	}
+
+	if (g->ancestry)
+		return g->ancestry->failed ? NULL : g->ancestry;
+
+	store = open_commit_graph_ancestry(r, g, NULL, NULL);
+	if (store) {
+		g->ancestry = store; /* store->failed == 0 */
+		return store;
+	}
+
+	CALLOC_ARRAY(store, 1);
+	store->failed = 1;
+	g->ancestry = store; /* cache the failed attempt so we do not retry */
+	trace2_data_string("ancestry", r,
+			   "open-failed", "no-store-opened");
+	return NULL;
+}
+
 /* Entry `i` of an index chunk: a walk index and the end of its record. */
 static inline const unsigned char *ancestry_index_entry(
 	const unsigned char *index, uint32_t i)
@@ -923,6 +1040,7 @@ static int ancestry_gather(const struct commit_graph_ancestry *store,
 			break;
 		}
 	}
+	ancestry_stats.reconstruct_steps += steps;
 	return ret;
 }
 
@@ -940,6 +1058,7 @@ static struct ancestry_vec *ancestry_reconstruct(
 	switch (ancestry_gather(store, ancestry_walk_of(store, pos), &g)) {
 	case ANCESTRY_STOP_ROOT:
 	case ANCESTRY_STOP_CHECKPOINT:
+		ancestry_stats.reconstruct_pairs += g.nr;
 		v = ancestry_vec_coalesce_pairs(g.pairs, g.nr);
 		break;
 	}
@@ -1098,6 +1217,226 @@ static void verify_ancestry_checkpoints(struct ancestry_verify *v, int delta)
 		prev_w = w;
 		start = stop;
 	}
+}
+
+/* Newest first by committer date, ties to the lower object ID. */
+static int ancestry_merge_base_cmp(const void *va, const void *vb)
+{
+	const struct commit *a = *(struct commit *const *)va;
+	const struct commit *b = *(struct commit *const *)vb;
+
+	if (a->date != b->date)
+		return a->date < b->date ? 1 : -1;
+	return oidcmp(&a->object.oid, &b->object.oid);
+}
+
+/* A merge-base candidate: the deepest common ancestor on one shared chain. */
+struct ancestry_candidate {
+	uint32_t chain, pos, count;
+	unsigned dropped : 1;
+};
+
+/*
+ * The commit of a candidate, setting *pos to its position, or NULL with
+ * *reason set.
+ */
+static struct commit *ancestry_candidate_commit(
+	struct repository *r, const struct commit_graph_ancestry *store,
+	const struct ancestry_candidate *cand, uint32_t *pos,
+	const char **reason)
+{
+	struct commit *c;
+	uint32_t chain, cpos;
+
+	*reason = "resolve";
+	if (ancestry_chain_pos_lookup(store, cand->chain, cand->pos, pos))
+		return NULL;
+	/* Only verify checks the Chain Positions chunk. */
+	ancestry_chain_at(store, *pos, &chain, &cpos);
+	if (chain != cand->chain || cpos != cand->pos)
+		return NULL;
+	*reason = "reconstruct";
+	c = ancestry_commit_at(r, store, *pos);
+	if (!c)
+		return NULL;
+	/*
+	 * Under GIT_COMMIT_GRAPH_PARANOIA, parsing checks that the commit
+	 * exists; a stale commit graph may list one that does not.
+	 */
+	*reason = "missing";
+	if (repo_parse_commit_gently(r, c, 1))
+		return NULL;
+	*reason = NULL;
+	return c;
+}
+
+/* Most ancestors first. */
+static int ancestry_candidate_cmp(const void *va, const void *vb)
+{
+	const struct ancestry_candidate *a =
+		*(const struct ancestry_candidate *const *)va;
+	const struct ancestry_candidate *b =
+		*(const struct ancestry_candidate *const *)vb;
+
+	return (a->count < b->count) - (a->count > b->count);
+}
+
+/*
+ * Drop the candidates, sorted by chain, that the merge base at pos reaches,
+ * looking up each chain of its vector.
+ */
+static int ancestry_drop_reached(const struct commit_graph_ancestry *store,
+				 uint32_t pos, struct ancestry_candidate *cand,
+				 size_t ncand)
+{
+	struct ancestry_vec *v = ancestry_reconstruct(store, pos);
+	size_t lo = 0;
+
+	if (!v)
+		return -1;
+	for (uint32_t i = 0; i < v->nr && lo < ncand; i++) {
+		size_t hi = ncand;
+
+		while (lo < hi) {
+			size_t mid = lo + (hi - lo) / 2;
+
+			if (cand[mid].chain < v->key[i])
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo < ncand && cand[lo].chain == v->key[i] &&
+		    v->val[i] >= cand[lo].pos)
+			cand[lo].dropped = 1;
+	}
+	ancestry_vec_unref(v);
+	return 0;
+}
+
+/*
+ * All merge bases of a and b, without a walk. On each chain, the deepest
+ * common ancestor sits at the lower of the two vectors' positions, and every
+ * common ancestor lies below one of these candidates. The candidate with the
+ * most ancestors is a merge base, so emit candidates in that order and drop
+ * those an emitted one reaches. Returns -1 when the store cannot answer.
+ */
+int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
+				      struct commit *b,
+				      struct commit_list **out)
+{
+	struct commit_graph_ancestry *store;
+	struct ancestry_vec *va = NULL, *vb = NULL;
+	struct ancestry_candidate *cand = NULL;
+	struct ancestry_candidate **order = NULL;
+	size_t ncand = 0, cand_alloc = 0;
+	struct commit_stack bases = COMMIT_STACK_INIT;
+	size_t i, j;
+	struct commit_list **tail = out;
+	const char *reason = NULL;
+	uint32_t pa, pb;
+	uint64_t shared = 0;
+	int ret = -1;
+
+	*out = NULL;
+	/*
+	 * Virtual commits from recursive merges have null oids and no graph
+	 * position, so leave them to the walk, as missing ones.
+	 */
+	if (!a || !b ||
+	    is_null_oid(&a->object.oid) || is_null_oid(&b->object.oid))
+		return -1;
+	if (repo_parse_commit(r, a) || repo_parse_commit(r, b))
+		return -1;
+	store = prepare_ancestry_store(r);
+	if (!store)
+		return -1;
+	if (!ancestry_covers(store, a, &pa) || !ancestry_covers(store, b, &pb)) {
+		reason = "uncovered";
+		goto cleanup;
+	}
+
+	va = ancestry_reconstruct(store, pa);
+	vb = va ? ancestry_reconstruct(store, pb) : NULL;
+	if (!vb) {
+		reason = "reconstruct";
+		goto cleanup;
+	}
+
+	/* One candidate per shared chain, at the lower of the two positions. */
+	for (i = j = 0; i < va->nr && j < vb->nr; ) {
+		uint32_t key, min, slot, count;
+
+		if (va->key[i] != vb->key[j]) {
+			if (va->key[i] < vb->key[j])
+				i++;
+			else
+				j++;
+			continue;
+		}
+		key = va->key[i];
+		min = va->val[i] < vb->val[j] ? va->val[i] : vb->val[j];
+		i++;
+		j++;
+		if (ancestry_chain_slot(store, key, min, &slot)) {
+			reason = "resolve";
+			goto cleanup;	/* malformed store; never guess */
+		}
+		count = ancestry_count_at_slot(store, slot);
+		if (!count) {
+			reason = "reconstruct";
+			goto cleanup;
+		}
+		ALLOC_GROW(cand, ncand + 1, cand_alloc);
+		cand[ncand].chain = key;
+		cand[ncand].pos = min;
+		cand[ncand].count = count;
+		cand[ncand].dropped = 0;
+		ncand++;
+		shared += min;
+	}
+
+	/*
+	 * A candidate reaches only candidates with fewer ancestors, so those
+	 * still standing in this order are the merge bases.
+	 */
+	ALLOC_ARRAY(order, ncand);
+	for (i = 0; i < ncand; i++)
+		order[i] = &cand[i];
+	QSORT(order, ncand, ancestry_candidate_cmp);
+	for (i = 0; i < ncand; i++) {
+		struct commit *base;
+		uint32_t pos;
+
+		if (order[i]->dropped)
+			continue;
+		base = ancestry_candidate_commit(r, store, order[i], &pos,
+						 &reason);
+		if (!base)
+			goto cleanup;
+		commit_stack_push(&bases, base);
+		order[i]->dropped = 1;
+		if (order[i]->count == shared)
+			break;	/* it reaches every common ancestor */
+		if (ancestry_drop_reached(store, pos, cand, ncand)) {
+			reason = "reconstruct";
+			goto cleanup;
+		}
+	}
+	QSORT(bases.items, bases.nr, ancestry_merge_base_cmp);
+	for (i = 0; i < bases.nr; i++)
+		tail = commit_list_append(bases.items[i], tail);
+	ret = 0;
+	ancestry_served(&ancestry_stats.merge_base);
+
+cleanup:
+	if (reason)
+		ancestry_declined(r, "merge-base", reason);
+	ancestry_vec_unref(va);
+	ancestry_vec_unref(vb);
+	free(cand);
+	free(order);
+	commit_stack_clear(&bases);
+	return ret;
 }
 
 /* Every ancestor count lies in [1, total]. */

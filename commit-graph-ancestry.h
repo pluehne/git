@@ -3,7 +3,9 @@
 
 #include "commit-graph.h"
 
+struct commit;
 struct commit_graph_ancestry;
+struct commit_list;
 struct repository;
 
 /*
@@ -12,6 +14,13 @@ struct repository;
  * layers' checksums. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
  */
+
+/*
+ * Whether reads may use the ancestry store: commitGraph.readAncestry is set,
+ * and the commit graph has generation numbers. Hooks check this before they
+ * allocate anything for the store.
+ */
+int commit_graph_ancestry_enabled(struct repository *r);
 
 /* Verify the ancestry store of g, reporting each problem via error(). */
 int verify_commit_graph_ancestry(struct repository *r, struct commit_graph *g,
@@ -22,5 +31,13 @@ void write_commit_graph_ancestry(struct odb_source *source,
 				 enum commit_graph_write_flags flags);
 
 void free_commit_graph_ancestry(struct commit_graph_ancestry *store);
+
+/*
+ * The merge bases of a and b, newest first by committer date and ties in
+ * object ID order. Returns -1 when the store cannot answer.
+ */
+int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
+				      struct commit *b,
+				      struct commit_list **out);
 
 #endif /* COMMIT_GRAPH_ANCESTRY_H */

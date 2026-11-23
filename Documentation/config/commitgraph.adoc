@@ -26,6 +26,17 @@ commitGraph.changedPaths::
 	`--no-changed-paths` option. Command-line option `--[no-]changed-paths`
 	always takes precedence over this configuration. Defaults to unset.
 
+commitGraph.readAncestry::
+	If true, compute the merge bases of two commits, as `git merge-base`
+	and commands such as `git merge` and `git rebase` do, from the
+	commit-graph ancestry store where possible, and by walking otherwise,
+	such as for commits that no store covers. The store's merge bases
+	come newest first by committer date, ties in object ID order, so that
+	`git merge-base` without `--all` prints the newest when the store
+	answers. Ignored when `GIT_COMMIT_GRAPH_PARANOIA` is true, as the
+	store cannot check that the commits it answers about exist.
+	Defaults to false.
+
 commitGraph.readChangedPaths::
 	Deprecated. Equivalent to commitGraph.changedPathsVersion=-1 if true, and
 	commitGraph.changedPathsVersion=0 if false. (If commitGraph.changedPathVersion

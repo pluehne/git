@@ -1,4 +1,5 @@
-# Helper functions for testing the commit-graph ancestry store.
+# Helper functions for testing the commit-graph ancestry store and the
+# merge-base fast path that reads it.
 #
 # Source after test-lib.sh. All fixtures built here are synthetic and
 # self-contained: they never reference any external repository or object id.
@@ -254,6 +255,221 @@ ancestry_fixup_checksum () {
 	rm -f "$f.body" "$f.ck"
 }
 
+# ancestry_reverse_full [objdir]
+#
+# Re-encode the full checkpoint record with the most pairs with its pairs in
+# reverse order, so that its keys wrap instead of ascending, and move the
+# offsets after it. Fix the checksum with ancestry_fixup_checksum.
+ancestry_reverse_full () {
+	f=$(ancestry_file "$1")
+	perl -e '
+		my ($f) = @ARGV;
+		open my $fh, "<", $f or die "open $f: $!";
+		binmode $fh; local $/; my $buf = <$fh>; close $fh;
+		my $be64 = sub { my ($h, $l) = unpack("NN", $_[0]); $h * 2**32 + $l };
+		my $nc = ord(substr($buf, 6, 1));
+		my (@toc, %start, %end);
+		push @toc, [substr($buf, 8 + 12 * $_, 4),
+			    $be64->(substr($buf, 12 + 12 * $_, 8))] for 0 .. $nc;
+		for my $k (0 .. $nc - 1) {
+			$start{$toc[$k][0]} = $toc[$k][1];
+			$end{$toc[$k][0]} = $toc[$k + 1][1];
+		}
+		my ($i0, $i1, $d0) = ($start{FCKI}, $end{FCKI}, $start{FCKD});
+		my $dec = sub {
+			my ($p) = @_;
+			my $c = ord(substr($buf, $$p++, 1));
+			my $v = $c & 127;
+			while ($c & 128) {
+				$c = ord(substr($buf, $$p++, 1));
+				$v = (($v + 1) << 7) + ($c & 127);
+			}
+			return $v;
+		};
+		my $enc = sub {
+			my ($v) = @_;
+			my @b = ($v & 127);
+			while ($v >>= 7) {
+				$v--;
+				unshift @b, 128 | ($v & 127);
+			}
+			return pack("C*", @b);
+		};
+		# The record with the most pairs.
+		my ($best, $from, $to, @pairs) = (-1);
+		my $s = 0;
+		for (my $e = $i0, my $idx = 0; $e < $i1; $e += 8, $idx++) {
+			my $rend = unpack("N", substr($buf, $e + 4, 4));
+			my $p = $d0 + $s;
+			my $n = unpack("N", substr($buf, $p, 4));
+			if ($n > @pairs) {
+				my ($q, $prev) = ($p + 4, 0);
+				@pairs = ();
+				for my $j (0 .. $n - 1) {
+					my $g = $dec->(\$q);
+					my $v = $dec->(\$q);
+					$prev = $j ? ($prev + $g + 1) % 2**32 : $g;
+					push @pairs, [$prev, $v];
+				}
+				($best, $from, $to) = ($idx, $s, $rend);
+			}
+			$s = $rend;
+		}
+		die "no record with two pairs" if @pairs < 2;
+		my ($new, $prev) = (pack("N", scalar @pairs), 0);
+		my $j = 0;
+		for my $pv (reverse @pairs) {
+			my $g = $j++ ? ($pv->[0] - $prev - 1) % 2**32 : $pv->[0];
+			$new .= $enc->($g) . $enc->($pv->[1]);
+			$prev = $pv->[0];
+		}
+		my $delta = length($new) - ($to - $from);
+		substr($buf, $d0 + $from, $to - $from) = $new;
+		($i0, $i1) = ($i0 + $delta, $i1 + $delta) if $i0 > $d0;
+		for (my $e = $i0 + 8 * $best; $e < $i1; $e += 8) {
+			my $rend = unpack("N", substr($buf, $e + 4, 4));
+			substr($buf, $e + 4, 4) = pack("N", $rend + $delta);
+		}
+		for my $k (0 .. $nc) {
+			next unless $toc[$k][1] > $d0;
+			my $off = $toc[$k][1] + $delta;
+			substr($buf, 12 + 12 * $k, 8) =
+				pack("NN", int($off / 2**32), $off % 2**32);
+		}
+		open my $out, ">", "$f.tmp" or die "open $f.tmp: $!";
+		binmode $out; print $out $buf; close $out;
+	' "$f" &&
+	mv -f "$f.tmp" "$f"
+}
+
+# --- reads with and without the store -----------------------------------------
+#
+# ancestry_stat <trace2-event-file> <name>  -> echoes a counter of the
+# "ancestry" "statistics" event, or 0 when the store was not consulted
+ancestry_stat () {
+	_v=$(sed -n "s/.*\"key\":\"statistics\",\"value\":{.*\"$2\":\([0-9]*\).*/\1/p" \
+		"$1" | tail -n 1) &&
+	echo "${_v:-0}"
+}
+
+# ancestry_fired <trace2-event-file>  -> the store answered a query
+ancestry_fired () {
+	test "$(ancestry_stat "$1" served)" -gt 0
+}
+
+# ancestry_two_modes [--walk] [--kind=<kind>] <git-args>...
+#
+# Run git with and without commitGraph.readAncestry and require the same
+# output and exit code. Also require that the store answered a query, of
+# <kind> if given (merge_base), or with --walk that it answered none. The
+# output is left in two-modes.actual.
+ancestry_two_modes () {
+	_op=-gt &&
+	_kind=served &&
+	if test "$1" = --walk
+	then
+		_op=-eq &&
+		shift
+	fi &&
+	case "$1" in
+	--kind=*)
+		_kind=${1#--kind=} &&
+		shift
+		;;
+	esac &&
+	rm -f two-modes.tr &&
+	_expect_code=0 &&
+	{
+		git -c commitGraph.readAncestry=false "$@" >two-modes.expect ||
+		_expect_code=$?
+	} &&
+	# 1 is an answer (no merge base); anything else is a failure
+	case "$_expect_code" in
+	0|1) ;;
+	*) return 1 ;;
+	esac &&
+	_actual_code=0 &&
+	{
+		GIT_TRACE2_EVENT="$PWD/two-modes.tr" git "$@" >two-modes.actual ||
+		_actual_code=$?
+	} &&
+	test "$_expect_code" = "$_actual_code" &&
+	test_cmp two-modes.expect two-modes.actual &&
+	test "$(ancestry_stat two-modes.tr "$_kind")" $_op 0
+}
+
+# mb_check <0|1> <rev> [<rev2>]
+#
+# merge-base --all <rev> <rev2> gives the same answer with and without the
+# store, which answers it exactly when the first argument is 1. Without
+# <rev2>, <rev> is its own second commit, so that the store reconstructs its
+# vector and resolves it as its own merge base.
+mb_check () {
+	if test "$1" = 1
+	then
+		shift &&
+		ancestry_two_modes --kind=merge_base merge-base --all "$1" "${2:-$1}"
+	else
+		shift &&
+		ancestry_two_modes --walk --kind=merge_base \
+			merge-base --all "$1" "${2:-$1}"
+	fi
+}
+
+# mb_each [--served | --walk | --no-compare] <base> <ref-pattern>...
+#
+# merge-base --all of <base> and each ref matching <ref-pattern> gives the
+# same answer with and without the store. With --served, the store must
+# answer at least one of them, with --walk none. With --no-compare, only
+# require that the reads with the store succeed. The trace2 events of the
+# reads with the store are appended to mb-each.tr.
+mb_each () {
+	_mode= &&
+	case "$1" in
+	--served|--walk|--no-compare)
+		_mode=$1 &&
+		shift
+		;;
+	esac &&
+	_base=$1 &&
+	shift &&
+	rm -f mb-each.tr &&
+	git for-each-ref --format="%(refname)" "$@" >mb-each.refs &&
+	test -s mb-each.refs &&
+	while read _ref
+	do
+		_actual_code=0 &&
+		{
+			GIT_TRACE2_EVENT="$PWD/mb-each.tr" \
+				git merge-base --all "$_base" "$_ref" \
+				>mb-each.actual || _actual_code=$?
+		} &&
+		case "$_actual_code" in
+		0|1) ;;
+		*) return 1 ;;
+		esac &&
+		if test "$_mode" != --no-compare
+		then
+			_expect_code=0 &&
+			{
+				git -c commitGraph.readAncestry=false \
+					merge-base --all "$_base" "$_ref" \
+					>mb-each.expect || _expect_code=$?
+			} &&
+			test "$_expect_code" = "$_actual_code" &&
+			test_cmp mb-each.expect mb-each.actual
+		fi || return 1
+	done <mb-each.refs &&
+	case "$_mode" in
+	--served)
+		grep "\"served\":[1-9]" mb-each.tr >/dev/null
+		;;
+	--walk)
+		! grep "\"served\":[1-9]" mb-each.tr >/dev/null
+		;;
+	esac
+}
+
 # ancestry_truncate <length> [objdir]
 ancestry_truncate () {
 	f=$(ancestry_file "$2") &&
@@ -324,4 +540,93 @@ dag_linear () {
 	done &&
 	git update-ref "$ns/root" "$ns/c0" &&
 	git update-ref "$ns/tip" "$ns/c$((n - 1))"
+}
+
+# dag_crisscross <ns>  -> criss-cross merges m1,m2 over shared parents a,b.
+#   root -> a, b ; m1 = merge(a,b) ; m2 = merge(a,b) ; t1 = child(m1); t2 = child(m2)
+# merge-base(t1,t2) = {a,b}, two incomparable bases. Sets refs/<ns>/{root,a,b,m1,m2,t1,t2}.
+dag_crisscross () {
+	ns=refs/$1
+	dag_commit "$ns/root" &&
+	dag_commit "$ns/a" "$ns/root" &&
+	dag_commit "$ns/b" "$ns/root" &&
+	dag_commit "$ns/m1" "$ns/a" "$ns/b" &&
+	dag_commit "$ns/m2" "$ns/a" "$ns/b" &&
+	dag_commit "$ns/t1" "$ns/m1" &&
+	dag_commit "$ns/t2" "$ns/m2"
+}
+
+# dag_octopus <ns> -> a 3-parent merge with 3 incomparable merge bases.
+#   root -> a,b,c ; oa=child(a) ob=child(b) oc=child(c)
+#   t1=merge(oa,ob,oc) ; t2=merge(a,b,c)  => merge-base(t1,t2) has 3 entries.
+dag_octopus () {
+	ns=refs/$1
+	dag_commit "$ns/root" &&
+	dag_commit "$ns/a" "$ns/root" &&
+	dag_commit "$ns/b" "$ns/root" &&
+	dag_commit "$ns/c" "$ns/root" &&
+	dag_commit "$ns/t2" "$ns/a" "$ns/b" "$ns/c" &&
+	dag_commit "$ns/oa" "$ns/a" &&
+	dag_commit "$ns/ob" "$ns/b" &&
+	dag_commit "$ns/oc" "$ns/c" &&
+	dag_commit "$ns/t1" "$ns/oa" "$ns/ob" "$ns/oc"
+}
+
+# dag_disjoint <ns> -> two unrelated roots, refs/<ns>/{t1,t2}. No common ancestor.
+dag_disjoint () {
+	ns=refs/$1
+	dag_commit "$ns/r1" &&
+	dag_commit "$ns/r2" &&
+	dag_commit "$ns/t1" "$ns/r1" &&
+	dag_commit "$ns/t2" "$ns/r2"
+}
+
+# random_dag <seed> <ncommits>
+#
+# Deterministic synthetic DAG. Uses test-tool genrandom for
+# reproducible parent selection, and refs every commit as refs/rd/c<i> in
+# creation order so that `commit-graph write --reachable` graphs the whole
+# pool. Two deterministic gadgets (a criss-cross and a double 3-way merge) are
+# appended so multi-base intersections are always exercised regardless of the
+# PRNG.
+random_dag () {
+	seed=$1; n=$2
+	test-tool genrandom "$seed" "$((n * 4))" >rd-raw &&
+	od -An -tu1 <rd-raw | tr -s ' ' '\n' | sed '/^$/d' >rd-bytes &&
+	dag_commit refs/rd/c0 || return 1
+	i=1
+	byteline=1
+	# Sets $b and advances, so it must not run in $(...).
+	pick_byte () {
+		b=$(sed -n "${byteline}p" rd-bytes)
+		byteline=$((byteline + 1))
+		test -n "$b" || b=0
+	}
+	while test $i -lt "$n"
+	do
+		pick_byte
+		kind=$(( b % 3 ))
+		pick_byte
+		p1=refs/rd/c$(( b % i ))
+		p2=
+		if test $i -ge 2 && test $kind -eq 0
+		then
+			pick_byte
+			p2=refs/rd/c$(( b % i ))
+			test "$p1" = "$p2" && p2=
+		fi
+		dag_commit "refs/rd/c$i" "$p1" ${p2:+"$p2"} || return 1
+		i=$((i + 1))
+	done
+	# --- deterministic gadgets, anchored on the root --------------------------
+	dag_commit refs/rd/x refs/rd/c0 &&
+	dag_commit refs/rd/y refs/rd/c0 &&
+	dag_commit refs/rd/z refs/rd/c0 &&
+	# criss-cross pair (m1,m2): 2 bases
+	dag_commit refs/rd/m1 refs/rd/x refs/rd/y &&
+	dag_commit refs/rd/m2 refs/rd/x refs/rd/y &&
+	# octopus pair (t1,t2): 3 bases
+	dag_commit refs/rd/t1 refs/rd/x refs/rd/y refs/rd/z &&
+	dag_commit refs/rd/t2 refs/rd/x refs/rd/y refs/rd/z &&
+	git update-ref HEAD refs/rd/t2
 }

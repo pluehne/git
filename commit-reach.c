@@ -3,6 +3,7 @@
 #include "git-compat-util.h"
 #include "commit.h"
 #include "commit-graph.h"
+#include "commit-graph-ancestry.h"
 #include "decorate.h"
 #include "hex.h"
 #include "prio-queue.h"
@@ -577,6 +578,11 @@ static int get_merge_bases_many_0(struct repository *r,
 	struct commit **rslt;
 	size_t cnt, i;
 	int ret;
+
+	/* The store's merge bases are independent, as cleanup requires. */
+	if (n == 1 && commit_graph_ancestry_enabled(r) &&
+	    !commit_graph_ancestry_merge_bases(r, one, twos[0], result))
+		return 0;
 
 	if (merge_bases_many(r, one, n, twos, mb_flags, result) < 0)
 		return -1;

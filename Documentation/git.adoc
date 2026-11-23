@@ -985,6 +985,8 @@ for full details.
 The default is "false", which disables the aforementioned behavior.
 Setting this to "true" enables the existence check so that stale commits
 will never be returned from the commit-graph at the cost of performance.
+It also stops queries from using the commit-graph ancestry store (see
+`commitGraph.readAncestry` in linkgit:git-config[1]).
 
 `GIT_ALLOW_PROTOCOL`::
 	If set to a colon-separated list of protocols, behave as if
