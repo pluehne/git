@@ -179,6 +179,7 @@ enum commit_graph_write_flags {
 	COMMIT_GRAPH_WRITE_BLOOM_FILTERS = (1 << 3),
 	COMMIT_GRAPH_NO_WRITE_BLOOM_FILTERS = (1 << 4),
 	COMMIT_GRAPH_WRITE_ANCESTRY = (1 << 5),
+	COMMIT_GRAPH_NO_WRITE_ANCESTRY = (1 << 6),
 };
 
 enum commit_graph_split_flags {

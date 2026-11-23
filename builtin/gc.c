@@ -28,6 +28,7 @@
 #include "strvec.h"
 #include "commit.h"
 #include "commit-graph.h"
+#include "commit-graph-ancestry.h"
 #include "packfile.h"
 #include "object-file.h"
 #include "odb.h"
@@ -852,7 +853,8 @@ static int should_write_commit_graph(struct gc_config *cfg UNUSED)
 
 	repo_clear_commit_marks(the_repository, SEEN);
 
-	return result;
+	/* A stale ancestry store heals only by a write. */
+	return result || commit_graph_ancestry_stale(the_repository);
 }
 
 static int run_write_commit_graph(struct maintenance_run_opts *opts)

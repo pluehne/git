@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='commit-graph ancestry store: builder, format, verify, split'
+test_description='commit-graph ancestry store: builder, format, verify, split, config'
 
 . ./test-lib.sh
 . "$TEST_DIRECTORY"/lib-chunk.sh
@@ -27,6 +27,22 @@ test_expect_success 'setup linear repo and write ancestry store' '
 	test_commit c4 &&
 	ancestry_write &&
 	ancestry_exists
+'
+
+test_expect_success 'config write builds ancestry store; verify --ancestry passes' '
+	rm -f "$(ancestry_file)" &&
+	git -c commitGraph.writeAncestry=true commit-graph write --reachable --no-progress &&
+	ancestry_exists &&
+	git commit-graph verify --ancestry 2>err &&
+	test_must_be_empty err
+'
+
+test_expect_success '--no-ancestry overrides config' '
+	test_when_finished ancestry_write &&
+	rm -f "$(ancestry_file)" &&
+	git -c commitGraph.writeAncestry=true \
+		commit-graph write --reachable --no-ancestry --no-progress &&
+	! ancestry_exists
 '
 
 test_expect_success 'a full rebuild is byte-identical' '
@@ -1416,7 +1432,12 @@ test_expect_success 'a top layer written later leaves the store below serving' '
 		mb_check 0 s4 s3 &&
 		test_trace2_data ancestry merge-base uncovered <two-modes.tr &&
 		git commit-graph verify --ancestry 2>err &&
-		test_grep "the ancestry store covers 3 of 4 commits" err
+		test_grep "the ancestry store covers 3 of 4 commits" err &&
+		# Maintenance does not take it for stale.
+		GIT_TRACE2_EVENT="$PWD/m.tr" git -c commitGraph.writeAncestry=true \
+			-c maintenance.commit-graph.auto=1 \
+			maintenance run --auto --task=commit-graph &&
+		test_grep ! "\"git\",\"commit-graph\",\"write\"" m.tr
 	)
 '
 
@@ -1488,6 +1509,108 @@ test_expect_success 'a no-op --ancestry rebuild of a fresh ancestry store does n
 '
 
 # --- operational --------------------------------------------------------------
+
+test_expect_success 'implicit build stays quiet and never fails the write' '
+	git init quietbuild &&
+	(
+		cd quietbuild &&
+		test_commit q1 &&
+		# generation v1 cannot build the ancestry store; implicit path must be quiet
+		git -c commitGraph.writeAncestry=true -c commitGraph.generationVersion=1 \
+			commit-graph write --reachable --no-progress 2>err &&
+		test_must_be_empty err &&
+		! ancestry_exists &&
+		# explicit --ancestry on the same unbuildable repo warns but exits 0
+		git -c commitGraph.generationVersion=1 \
+			commit-graph write --reachable --ancestry --no-progress 2>err2 &&
+		test_grep "lacks corrected commit dates" err2 &&
+		test_line_count = 1 err2
+	)
+'
+
+test_expect_success 'gc regenerates the ancestry store keyed to the fresh graph' '
+	git init gcrepo &&
+	(
+		cd gcrepo &&
+		test_commit gc1 &&
+		test_commit gc2 &&
+		git -c commitGraph.writeAncestry=true gc &&
+		ancestry_exists &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success 'later writes and gc keep the ancestry store' '
+	(
+		cd gcrepo &&
+		test_commit gc3 &&
+		git commit-graph write --reachable --no-progress &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 gc3 &&
+		test_commit gc4 &&
+		git gc &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 gc4
+	)
+'
+
+test_expect_success 'a --no-ancestry write leaves an existing ancestry store stale-rejected' '
+	(
+		cd gcrepo &&
+		test_commit gc5 &&
+		git commit-graph write --reachable --no-ancestry --no-progress &&
+		mb_check 0 gc5 &&
+		# with no store left, plain writes write none
+		rm -f $graphdir/*.ancestry &&
+		git commit-graph write --reachable --no-progress &&
+		! ancestry_exists
+	)
+'
+
+test_expect_success 'a held .lock skips the ancestry write up front, loudly' '
+	git init lockrepo &&
+	(
+		cd lockrepo &&
+		test_commit l1 &&
+		test_commit l2 &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		lockfile="$(ancestry_file).lock" &&
+		rm -f "$(ancestry_file)" &&
+		: >"$lockfile" &&
+		# config-implied write: skip stays quiet on stderr, datum fires
+		GIT_TRACE2_EVENT="$PWD/lk.json" git -c commitGraph.writeAncestry=true \
+			commit-graph write --reachable --no-progress 2>lkerr &&
+		test_must_be_empty lkerr &&
+		test_path_is_file .git/objects/info/commit-graph &&
+		! ancestry_exists &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"lock-held\"" lk.json &&
+		test_grep ! "write-failed" lk.json &&
+		# explicit --ancestry: same skip, but the lock file is NAMED
+		git commit-graph write --reachable --ancestry --no-progress 2>lkerr2 &&
+		test_grep "skipping the ancestry store, as .*\.lock. exists" lkerr2 &&
+		test_grep "remove the file and try again" lkerr2 &&
+		test_grep ! "could not be written" lkerr2 &&
+		# lock released: the next write heals
+		rm -f "$lockfile" &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		ancestry_exists
+	)
+'
+
+test_expect_success POSIXPERM,SANITY 'an unwritable store directory is not a held lock' '
+	test_when_finished "chmod u+w lockrepo/.git/objects/info/commit-graphs" &&
+	(
+		cd lockrepo &&
+		rm -f $graphdir/* &&
+		chmod a-w $graphdir &&
+		GIT_TRACE2_EVENT="$PWD/perm.json" git commit-graph write \
+			--reachable --ancestry --no-progress 2>err &&
+		test_grep "unable to create" err &&
+		test_grep ! "skipping the ancestry store" err &&
+		test_grep ! "lock-held" perm.json &&
+		! ancestry_exists
+	)
+'
 
 test_expect_success 'a store directory that cannot be created fails only the store' '
 	git init nodir &&
@@ -1575,6 +1698,35 @@ test_expect_success 'a deep history serves merge bases across checkpoints' '
 
 # --- staleness, healing, and expiry -------------------------------------------
 
+# Every store annotates a layer of the chain, and the top layer has one.
+ancestry_stores_in_chain () {
+	ls "$graphdir" | sed -n "s/^graph-\(.*\)\.ancestry$/\1/p" >stores &&
+	sort "$graphdir/commit-graph-chain" >layers &&
+	comm -23 stores layers >orphans &&
+	test_must_be_empty orphans &&
+	test_grep "^$(tail -n 1 "$graphdir/commit-graph-chain")\$" stores
+}
+
+test_expect_success '--split=replace rebuilds the store and expires the old ones' '
+	git init split-replace &&
+	(
+		cd split-replace &&
+		test_commit r1 &&
+		test_commit r2 &&
+		ancestry_write --split=no-merge &&
+		test_commit r3 &&
+		ancestry_write --split=no-merge &&
+		test_line_count = 2 $graphdir/commit-graph-chain &&
+		ancestry_write_trace "$PWD/w.tr" --split=replace &&
+		test_line_count = 1 $graphdir/commit-graph-chain &&
+		test "$(ancestry_build_path "$PWD/w.tr")" = full &&
+		ancestry_stores_in_chain &&
+		test_line_count = 1 stores &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD
+	)
+'
+
 test_expect_success 'a missing ancestry store is not "fresh": the next write rebuilds it' '
 	git init missing-store &&
 	(
@@ -1618,6 +1770,43 @@ test_expect_success 'a store without the positions chunk is rejected' '
 	)
 '
 
+test_expect_success 'expiry removes a store orphaned by a monolithic rewrite' '
+	git init expire-orphan &&
+	(
+		cd expire-orphan &&
+		test_commit o1 &&
+		test_commit o2 &&
+		ancestry_write &&
+		old_ancestry=$(ancestry_file) &&
+		# A new commit changes the monolithic graph checksum: the old
+		# store is keyed to a checksum that names neither a .graph layer
+		# nor the current commit-graph file, so expiry removes it.
+		test_commit o3 &&
+		ancestry_write &&
+		test_path_is_missing "$old_ancestry" &&
+		# the fresh store survives the same expiry
+		ancestry_exists &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success 'expiry keeps the store of an unchanged monolithic graph' '
+	git init monokeep &&
+	(
+		cd monokeep &&
+		test_commit u1 &&
+		test_commit u2 &&
+		ancestry_write &&
+		store=$(ancestry_file) &&
+		# Rewriting the same history yields the same checksum, so the
+		# store stays fresh and the write does not rebuild it.
+		ancestry_write_trace "$PWD/u.tr" &&
+		test "$(ancestry_build_path "$PWD/u.tr")" = none &&
+		test_path_is_file "$store" &&
+		git commit-graph verify --ancestry
+	)
+'
+
 test_expect_success 'a write over a store below adds none for the top layer' '
 	git init tip-hole &&
 	(
@@ -1634,6 +1823,107 @@ test_expect_success 'a write over a store below adds none for the top layer' '
 		# queries above the boundary.
 		mb_check 1 p2 p1 &&
 		mb_check 0 p3 p1
+	)
+'
+
+# --- maintenance --------------------------------------------------------------
+
+test_expect_success 'post-push auto maintenance builds graph and ancestry' '
+	git init --bare server.git &&
+	git -C server.git config commitGraph.writeAncestry true &&
+	git -C server.git config maintenance.commit-graph.auto 1 &&
+	git init client &&
+	(
+		cd client &&
+		test_commit h1 &&
+		test_commit h2 &&
+		git push ../server.git HEAD:refs/heads/main
+	) &&
+	# the auto maintenance that receive-pack spawns after the push finds
+	# un-graphed commits and writes the graph with its store
+	test_path_is_file server.git/objects/info/commit-graphs/commit-graph-chain &&
+	ancestry_exists server.git &&
+	git -C server.git commit-graph verify --ancestry
+'
+
+test_expect_success 'a missing store alone triggers the auto commit-graph task' '
+	# Everything is fresh and nothing new was pushed: the auto condition
+	# stays quiet. Backdate the chain so a same-second rewrite cannot
+	# hide behind mtime granularity.
+	test-tool chmtime =-5 server.git/objects/info/commit-graphs/commit-graph-chain &&
+	old_mtime=$(test-tool chmtime --get server.git/objects/info/commit-graphs/commit-graph-chain) &&
+	git -C server.git maintenance run --auto --task=commit-graph &&
+	test "$(test-tool chmtime --get server.git/objects/info/commit-graphs/commit-graph-chain)" = "$old_mtime" &&
+	# Delete the ancestry store. With no un-graphed commits, only the
+	# staleness check can trigger the task.
+	rm -f server.git/objects/info/commit-graphs/graph-*.ancestry &&
+	git -C server.git maintenance run --auto --task=commit-graph &&
+	ancestry_exists server.git &&
+	git -C server.git commit-graph verify --ancestry
+'
+
+test_expect_success 'auto maintenance does not rewrite a graph whose store it cannot build' '
+	git init generation-v1 &&
+	(
+		cd generation-v1 &&
+		test_commit t1 &&
+		test_commit t2 &&
+		git config commitGraph.generationVersion 1 &&
+		git config commitGraph.writeAncestry true &&
+		git config maintenance.commit-graph.auto 1 &&
+		# the write itself refuses the ancestry store (no corrected dates)
+		git commit-graph write --reachable --no-progress &&
+		! ancestry_exists &&
+		# the store can never be built, so the auto condition must not
+		# treat it as stale, or every maintenance run rewrites the graph
+		GIT_TRACE2_EVENT="$PWD/mt.json" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep ! "\"git\",\"commit-graph\",\"write\"" mt.json &&
+		! ancestry_exists &&
+		# a new commit makes the same run write the graph
+		git config maintenance.auto false &&
+		test_commit t3 &&
+		GIT_TRACE2_EVENT="$PWD/mt2.json" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep "\"git\",\"commit-graph\",\"write\"" mt2.json &&
+		! ancestry_exists
+	)
+'
+
+test_expect_success 'a lock left behind stops retries until its layer expires' '
+	git init leftlock &&
+	(
+		cd leftlock &&
+		git config maintenance.auto false &&
+		test_commit l1 &&
+		git commit-graph write --reachable --split --no-ancestry --no-progress &&
+		test_commit l2 &&
+		git commit-graph write --reachable --split=no-merge --no-ancestry \
+			--no-progress &&
+		lock=$graphdir/graph-$(ancestry_graph_hash).ancestry.lock &&
+		>"$lock" &&
+		git config commitGraph.writeAncestry true &&
+		git config maintenance.commit-graph.auto 1 &&
+		GIT_TRACE2_EVENT="$PWD/held.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep ! "\"git\",\"commit-graph\",\"write\"" held.tr &&
+		# without the lock, the same run writes
+		rm -f "$lock" &&
+		GIT_TRACE2_EVENT="$PWD/free.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep "\"git\",\"commit-graph\",\"write\"" free.tr &&
+		ancestry_exists &&
+		# a running build may hold a fresh lock; an old one is left behind
+		>"$lock" &&
+		first=$(head -n 1 $graphdir/commit-graph-chain) &&
+		fresh=$graphdir/graph-$first.ancestry.lock &&
+		>"$fresh" &&
+		test-tool chmtime =-7200 "$lock" &&
+		test_commit l3 &&
+		git commit-graph write --reachable --split=replace --no-progress &&
+		test_path_is_missing "$lock" &&
+		test_path_is_file "$fresh" &&
+		ancestry_exists
 	)
 '
 
@@ -1771,6 +2061,45 @@ test_expect_success 'verify --object-dir checks parents in the graph it verifies
 		git commit-graph write --reachable --no-progress &&
 		git commit-graph verify --shallow --ancestry \
 			--object-dir="$PWD/../od-net/.git/objects"
+	)
+'
+
+test_expect_success 'a fork writes no store for its alternate'"'"'s layers' '
+	git init shared2 &&
+	(
+		cd shared2 &&
+		test_commit b1 &&
+		test_commit b2 &&
+		git commit-graph write --reachable --split --no-ancestry \
+			--no-progress
+	) &&
+	git init fork2 &&
+	echo "$PWD/shared2/.git/objects" >fork2/.git/objects/info/alternates &&
+	main_oid=$(git -C shared2 rev-parse HEAD) &&
+	git -C fork2 update-ref refs/heads/main "$main_oid" &&
+	(
+		cd fork2 &&
+		git config commitGraph.writeAncestry true &&
+		git config maintenance.commit-graph.auto 1 &&
+		# Like the commit graph, which writes no layer here, the fork
+		# leaves the stores of the alternate'"'"'s layers to the alternate.
+		GIT_TRACE2_EVENT="$PWD/m.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep ! "\"git\",\"commit-graph\",\"write\"" m.tr &&
+		git commit-graph write --reachable --split --ancestry \
+			--no-progress 2>err &&
+		test_must_be_empty err &&
+		test_path_is_missing $graphdir &&
+		mb_check 0 main &&
+		git -C ../shared2 commit-graph write --reachable --split \
+			--ancestry --no-progress &&
+		mb_check 1 main &&
+		# a commit of its own makes the same run write
+		git config maintenance.auto false &&
+		test_commit f1 &&
+		GIT_TRACE2_EVENT="$PWD/m2.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep "\"git\",\"commit-graph\",\"write\"" m2.tr
 	)
 '
 

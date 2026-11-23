@@ -86,6 +86,44 @@ static int ancestry_store_opens(struct repository *r, struct commit_graph *g)
 }
 
 /*
+ * Whether writes are configured and the store needs a rebuild. Maintenance
+ * uses this as an auto condition, so that a skipped or failed write heals.
+ */
+int commit_graph_ancestry_stale(struct repository *r)
+{
+	struct commit_graph *g;
+	char *lock;
+	int locked;
+
+	prepare_repo_settings(r);
+	if (!r->settings.commit_graph_write_ancestry)
+		return 0;
+	/* A graph without corrected dates cannot have a store. */
+	if (!corrected_commit_dates_enabled(r))
+		return 0;
+	g = r->objects->commit_graph;
+	/* The stores of an alternate's graph are its owner's to write. */
+	if (g->odb_source != r->objects->sources)
+		return 0;
+	/*
+	 * A lock means a write runs, or a killed one left it until the layer
+	 * expires; a write now would only skip.
+	 */
+	lock = get_split_graph_filename_ext(r->objects->sources,
+					    oid_to_hex(&g->oid), "ancestry.lock");
+	locked = file_exists(lock);
+	free(lock);
+	if (locked)
+		return 0;
+	/*
+	 * A write builds a store only when no layer has one that opens, as
+	 * readers serve the commits below the top layers from a store lower
+	 * down; see write_ancestry_store().
+	 */
+	return !ancestry_store_opens(r, g);
+}
+
+/*
  * Default checkpoint spacing K: every commit's ancestry vector is recoverable
  * within K walk-parent steps. A larger K makes the store smaller and the
  * deepest reconstruction slower. See commitGraph.ancestryCheckpointSpacing.
@@ -1327,22 +1365,25 @@ static void ancestry_write_context_release(struct ancestry_write_context *ctx)
 
 /* Lock the store. Returns -2 when the lock is held, as another write runs. */
 static int ancestry_write_lock(struct repository *r, struct lock_file *lk,
-			       char *filename)
+			       char *filename, int quiet)
 {
 	if (safe_create_leading_directories(r, filename)) {
-		error_errno(_("unable to create leading directories of %s"),
-			    filename);
+		if (!quiet)
+			error_errno(_("unable to create leading directories of %s"),
+				    filename);
 		return -1;
 	}
 	if (repo_hold_lock_file_for_update_mode(r, lk, filename, 0, 0444) >= 0)
 		return 0;
 	if (errno != EEXIST) {
-		error_errno(_("unable to create '%s.lock'"), filename);
+		if (!quiet)
+			error_errno(_("unable to create '%s.lock'"), filename);
 		return -1;
 	}
-	warning(_("skipping the ancestry store, as '%s.lock' exists\n"
-		  "If no other Git process is running, remove the file "
-		  "and try again."), filename);
+	if (!quiet)
+		warning(_("skipping the ancestry store, as '%s.lock' exists\n"
+			  "If no other Git process is running, remove the file "
+			  "and try again."), filename);
 	return -2;
 }
 
@@ -1706,6 +1747,11 @@ static int write_ancestry_store(struct odb_source *source,
 		.report_progress = !!(flags & COMMIT_GRAPH_WRITE_PROGRESS),
 		.build = ANCESTRY_BUILD_INIT,
 	};
+	/*
+	 * Writes implied by config would report the same failure on every run,
+	 * so only an explicit --ancestry reports why it failed.
+	 */
+	int quiet = !(flags & COMMIT_GRAPH_WRITE_ANCESTRY);
 	struct commit_graph *g, *own = NULL;
 	struct lock_file lk = LOCK_INIT;
 	char *filename = NULL;
@@ -1749,7 +1795,7 @@ static int write_ancestry_store(struct odb_source *source,
 	/* Lock before building, so that concurrent writers build once. */
 	filename = get_split_graph_filename_ext(source, oid_to_hex(&g->oid),
 						"ancestry");
-	ret = ancestry_write_lock(r, &lk, filename);
+	ret = ancestry_write_lock(r, &lk, filename, quiet);
 	if (ret) {
 		ctx.fallback_reason = ret == -2 ? ANCESTRY_WRITE_LOCK_HELD
 					      : ANCESTRY_WRITE_UNWRITABLE;
@@ -1786,18 +1832,42 @@ cleanup:
 	return ret;
 }
 
+/* Whether a layer of g from source has an ancestry file. */
+int commit_graph_has_ancestry(struct commit_graph *g,
+			      struct odb_source *source)
+{
+	for (; g; g = g->base_graph) {
+		char *name;
+		int found;
+
+		if (g->odb_source != source)
+			continue;
+		name = get_split_graph_filename_ext(source, oid_to_hex(&g->oid),
+						    "ancestry");
+		found = file_exists(name);
+		free(name);
+		if (found)
+			return 1;
+	}
+	return 0;
+}
+
 /*
- * Write the store after a commit graph write, for --ancestry. A build that
- * fails does not fail the graph write.
+ * Write the store after a commit graph write, for --ancestry or
+ * commitGraph.writeAncestry. A build that fails does not fail the graph write.
  */
 void write_commit_graph_ancestry(struct odb_source *source,
-				 enum commit_graph_write_flags flags)
+				 enum commit_graph_write_flags flags, int keep)
 {
 	struct repository *r = source->odb->repo;
 	enum ancestry_write_reason reason = ANCESTRY_WRITE_OK;
 	int ret;
 
-	if (!(flags & COMMIT_GRAPH_WRITE_ANCESTRY))
+	if (flags & COMMIT_GRAPH_NO_WRITE_ANCESTRY)
+		return;
+	prepare_repo_settings(r);
+	if (!(flags & COMMIT_GRAPH_WRITE_ANCESTRY) &&
+	    !r->settings.commit_graph_write_ancestry && !keep)
 		return;
 	/* A write that adds nothing leaves the graph open; reload it. */
 	close_commit_graph(r->objects);
@@ -1808,10 +1878,15 @@ void write_commit_graph_ancestry(struct odb_source *source,
 	ret = write_ancestry_store(source, flags, &reason);
 	trace2_region_leave("ancestry", "write", r);
 
-	/* A skipped build (-2) has already said why. */
+	/* A skipped build (-2) has already said why if asked to. */
 	if (!ret || ret == -2)
 		return;
-	warning(_("commit-graph written, but the ancestry store "
-		  "could not be written: %s"),
-		_(ancestry_write_reasons[reason].message));
+	/* Automatic builds trace a failure instead of warning on every run. */
+	if (flags & COMMIT_GRAPH_WRITE_ANCESTRY)
+		warning(_("commit-graph written, but the ancestry store "
+			  "could not be written: %s"),
+			_(ancestry_write_reasons[reason].message));
+	else
+		trace2_data_intmax("ancestry", r,
+				   "write-failed", 1);
 }

@@ -35,7 +35,7 @@ commitGraph.readAncestry::
 	`git merge-base` without `--all` prints the newest when the store
 	answers. Ignored when `GIT_COMMIT_GRAPH_PARANOIA` is true, as the
 	store cannot check that the commits it answers about exist.
-	Defaults to false.
+	Independent of `commitGraph.writeAncestry`. Defaults to false.
 
 commitGraph.readChangedPaths::
 	Deprecated. Equivalent to commitGraph.changedPathsVersion=-1 if true, and
@@ -64,3 +64,12 @@ If 2, Git will only read version 2 Bloom filters, and will write version 2
 Bloom filters.
 +
 See linkgit:git-commit-graph[1] for more information.
+
+commitGraph.writeAncestry::
+	If true, every commit-graph write, including those of `git gc` and
+	`git maintenance`, also writes the commit-graph ancestry store, as
+	`--ancestry` does (see linkgit:git-commit-graph[1]). A store that
+	cannot be built does not fail the commit-graph write, and a missing
+	or stale store makes `git maintenance run --auto` consider the
+	commit-graph task due. Defaults to false; writes still keep building
+	stores where needed once a layer of the commit-graph has one.

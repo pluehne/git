@@ -1192,6 +1192,7 @@ struct write_commit_graph_context {
 	struct repository *r;
 	struct odb_source *odb_source;
 	char *graph_name;
+	unsigned char file_hash[GIT_MAX_RAWSZ];
 	struct oid_array oids;
 	struct commit_stack commits;
 	int num_extra_edges;
@@ -2165,7 +2166,6 @@ static int write_commit_graph_file(struct write_commit_graph_context *ctx)
 	const unsigned hashsz = ctx->r->hash_algo->rawsz;
 	struct strbuf progress_title = STRBUF_INIT;
 	struct chunkfile *cf;
-	unsigned char file_hash[GIT_MAX_RAWSZ];
 
 	if (ctx->split) {
 		struct strbuf tmp_file = STRBUF_INIT;
@@ -2283,7 +2283,7 @@ static int write_commit_graph_file(struct write_commit_graph_context *ctx)
 	}
 
 	close_commit_graph(ctx->r->objects);
-	finalize_hashfile(f, file_hash, FSYNC_COMPONENT_COMMIT_GRAPH,
+	finalize_hashfile(f, ctx->file_hash, FSYNC_COMPONENT_COMMIT_GRAPH,
 			  CSUM_HASH_IN_STREAM | CSUM_FSYNC);
 	free_chunkfile(cf);
 
@@ -2321,7 +2321,7 @@ static int write_commit_graph_file(struct write_commit_graph_context *ctx)
 
 		free(ctx->commit_graph_hash_after[ctx->num_commit_graphs_after - 1]);
 		ctx->commit_graph_hash_after[ctx->num_commit_graphs_after - 1] =
-			xstrdup(hash_to_hex_algop(file_hash, ctx->r->hash_algo));
+			xstrdup(hash_to_hex_algop(ctx->file_hash, ctx->r->hash_algo));
 		final_graph_name = get_split_graph_filename(ctx->odb_source,
 					ctx->commit_graph_hash_after[ctx->num_commit_graphs_after - 1]);
 		free(ctx->commit_graph_filenames_after[ctx->num_commit_graphs_after - 1]);
@@ -2565,6 +2565,7 @@ static void expire_commit_graphs(struct write_commit_graph_context *ctx)
 	struct dirent *de;
 	size_t dirnamelen;
 	timestamp_t expire_time = time(NULL);
+	char *monolithic = NULL;
 
 	if (ctx->opts && ctx->opts->expire_time)
 		expire_time = ctx->opts->expire_time;
@@ -2573,6 +2574,9 @@ static void expire_commit_graphs(struct write_commit_graph_context *ctx)
 		unlink(chain_file_name);
 		free(chain_file_name);
 		ctx->num_commit_graphs_after = 0;
+		monolithic = get_split_graph_filename(
+			ctx->odb_source,
+			hash_to_hex_algop(ctx->file_hash, ctx->r->hash_algo));
 	}
 
 	strbuf_addstr(&path, ctx->odb_source->path);
@@ -2587,6 +2591,8 @@ static void expire_commit_graphs(struct write_commit_graph_context *ctx)
 	while ((de = readdir(dir)) != NULL) {
 		struct stat st;
 		uint32_t i, found = 0;
+		size_t len;
+		int ancestry, lock;
 
 		strbuf_setlen(&path, dirnamelen);
 		strbuf_addstr(&path, de->d_name);
@@ -2596,12 +2602,29 @@ static void expire_commit_graphs(struct write_commit_graph_context *ctx)
 
 		if (st.st_mtime > expire_time)
 			continue;
-		if (path.len < 6 || strcmp(path.buf + path.len - 6, ".graph"))
+
+		/*
+		 * An ancestry file expires with the graph layer it annotates,
+		 * and so does a lock that a killed writer left behind, once no
+		 * running build can still hold it.
+		 */
+		len = path.len;
+		lock = strip_suffix_mem(path.buf, &len, ".ancestry.lock");
+		if (lock && st.st_mtime > time(NULL) - 3600)
+			continue;
+		ancestry = lock || strip_suffix_mem(path.buf, &len, ".ancestry");
+		if (!ancestry && !strip_suffix_mem(path.buf, &len, ".graph"))
+			continue;
+		if (ancestry && monolithic &&
+		    !strncmp(monolithic, path.buf, len) &&
+		    !strcmp(monolithic + len, ".graph"))
 			continue;
 
 		for (i = 0; i < ctx->num_commit_graphs_after; i++) {
-			if (!strcmp(ctx->commit_graph_filenames_after[i],
-				    path.buf)) {
+			const char *name = ctx->commit_graph_filenames_after[i];
+
+			if (!strncmp(name, path.buf, len) &&
+			    !strcmp(name + len, ".graph")) {
 				found = 1;
 				break;
 			}
@@ -2615,6 +2638,7 @@ out:
 	if(dir)
 		closedir(dir);
 	strbuf_release(&path);
+	free(monolithic);
 }
 
 int write_commit_graph(struct odb_source *source,
@@ -2638,6 +2662,7 @@ int write_commit_graph(struct odb_source *source,
 	uint32_t i;
 	int res = 0;
 	int replace = 0;
+	int keep_ancestry;
 	struct bloom_filter_settings bloom_settings = DEFAULT_BLOOM_FILTER_SETTINGS;
 	struct topo_level_slab topo_levels;
 	struct commit_graph *g;
@@ -2690,6 +2715,9 @@ int write_commit_graph(struct odb_source *source,
 	}
 
 	bloom_settings.hash_version = bloom_settings.hash_version == 2 ? 2 : 1;
+
+	/* We have ancestry stores already. Keep them for the next graph. */
+	keep_ancestry = commit_graph_has_ancestry(g, ctx.odb_source);
 
 	if (ctx.split) {
 		for (struct commit_graph *chain = g; chain; chain = chain->base_graph)
@@ -2778,7 +2806,7 @@ int write_commit_graph(struct odb_source *source,
 
 write_ancestry:
 	if (!res)
-		write_commit_graph_ancestry(ctx.odb_source, flags);
+		write_commit_graph_ancestry(ctx.odb_source, flags, keep_ancestry);
 
 cleanup:
 	free(ctx.graph_name);

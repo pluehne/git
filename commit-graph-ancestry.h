@@ -22,13 +22,26 @@ struct repository;
  */
 int commit_graph_ancestry_enabled(struct repository *r);
 
+/*
+ * Whether the ancestry store is configured for writing but cannot serve
+ * readers, so that the next commit graph write should rebuild it.
+ */
+int commit_graph_ancestry_stale(struct repository *r);
+
 /* Verify the ancestry store of g, reporting each problem via error(). */
 int verify_commit_graph_ancestry(struct repository *r, struct commit_graph *g,
 				 int flags);
 
-/* Write the ancestry store after a commit graph write, if asked to. */
+/* Whether a layer of g that lives in source has an ancestry store. */
+int commit_graph_has_ancestry(struct commit_graph *g,
+			      struct odb_source *source);
+
+/*
+ * Write the ancestry store after a commit graph write, if asked to or if
+ * `keep` says that the graph before the write had stores.
+ */
 void write_commit_graph_ancestry(struct odb_source *source,
-				 enum commit_graph_write_flags flags);
+				 enum commit_graph_write_flags flags, int keep);
 
 void free_commit_graph_ancestry(struct commit_graph_ancestry *store);
 

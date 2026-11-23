@@ -640,6 +640,7 @@ integration_tests = [
   't5334-incremental-multi-pack-index.sh',
   't5335-compact-multi-pack-index.sh',
   't5336-commit-graph-ancestry.sh',
+  't5337-commit-graph-ancestry-toggle.sh',
   't5351-unpack-large-objects.sh',
   't5400-send-pack.sh',
   't5401-update-hooks.sh',

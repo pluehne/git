@@ -272,6 +272,7 @@ static int graph_write(int argc, const char **argv, const char *prefix,
 
 	opts.progress = isatty(2);
 	opts.enable_changed_paths = -1;
+	opts.ancestry = -1;
 	write_opts.size_multiple = 2;
 	write_opts.max_commits = 0;
 	write_opts.expire_time = 0;
@@ -302,8 +303,10 @@ static int graph_write(int argc, const char **argv, const char *prefix,
 	if (opts.enable_changed_paths == 1 ||
 	    git_env_bool(GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS, 0))
 		flags |= COMMIT_GRAPH_WRITE_BLOOM_FILTERS;
-	if (opts.ancestry)
+	if (opts.ancestry == 1)
 		flags |= COMMIT_GRAPH_WRITE_ANCESTRY;
+	else if (opts.ancestry == 0)
+		flags |= COMMIT_GRAPH_NO_WRITE_ANCESTRY;
 
 	source = odb_find_source_or_die(the_repository->objects, opts.obj_dir);
 

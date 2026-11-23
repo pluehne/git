@@ -93,6 +93,12 @@ not given stores of this repository's own.
 A history so wide that its store would take more than 256 bytes of
 checkpoints and merge-deltas per commit of the layer, and more than
 1 MiB in all, gets no store, and queries walk instead.
+If this option is given, future commit-graph writes, including those of
+`git gc` and `git maintenance`, will automatically assume that it was
+intended as long as a layer of the commit-graph has a store. Use
+`--no-ancestry` to stop writing stores; the existing ones keep serving
+the layers they belong to and expire with them. `--ancestry` is implied
+by config `commitGraph.writeAncestry=true`.
 +
 With the `--max-new-filters=<n>` option, generate at most `n` new Bloom
 filters (if `--changed-paths` is specified). If `n` is `-1`, no limit is
