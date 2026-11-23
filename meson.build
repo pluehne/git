@@ -600,6 +600,7 @@ libgit_sources += custom_target(
 builtin_sources = [
   hook_list,
   'builtin/add.c',
+  'builtin/ahead-behind.c',
   'builtin/am.c',
   'builtin/annotate.c',
   'builtin/apply.c',

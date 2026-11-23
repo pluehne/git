@@ -1225,4 +1225,151 @@ test_expect_success 'merge-base without --all, clock skew, v1 commit-graph' '
 	merge_base_all_modes skew-P1 skew-P2
 '
 
+test_ahead_behind () {
+	test_expect_success "ahead-behind($1):linear" '
+		cat >input <<-\EOF &&
+		commit-1-1
+		commit-1-3
+		commit-1-5
+		commit-1-8
+		EOF
+		cat >expect <<-\EOF &&
+		commit-1-1 0 8
+		commit-1-3 0 6
+		commit-1-5 0 4
+		commit-1-8 0 1
+		EOF
+		run_all_modes git ahead-behind --base=commit-1-9 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind($1):all" '
+		cat >input <<-\EOF &&
+		commit-1-1
+		commit-2-4
+		commit-4-2
+		commit-4-4
+		EOF
+		cat >expect <<-\EOF &&
+		commit-1-1 0 24
+		commit-2-4 0 17
+		commit-4-2 0 17
+		commit-4-4 0 9
+		EOF
+		run_all_modes git ahead-behind --base=commit-5-5 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind($1):some" '
+		cat >input <<-\EOF &&
+		commit-1-1
+		commit-5-3
+		commit-4-8
+		commit-9-9
+		EOF
+		cat >expect <<-\EOF &&
+		commit-1-1 0 53
+		commit-5-3 0 39
+		commit-4-8 8 30
+		commit-9-9 27 0
+		EOF
+		run_all_modes git ahead-behind --base=commit-9-6 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind($1):none" '
+		cat >input <<-\EOF &&
+		commit-7-5
+		commit-4-8
+		commit-9-9
+		EOF
+		cat >expect <<-\EOF &&
+		commit-7-5 7 4
+		commit-4-8 16 16
+		commit-9-9 49 0
+		EOF
+		run_all_modes git ahead-behind --base=commit-8-4 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind($1):pairs" '
+		>input &&
+		cat >expect <<-\EOF &&
+		commit-1-1 0 24
+		commit-4-8 8 30
+		EOF
+		run_all_modes git ahead-behind \
+			commit-5-5..commit-1-1 commit-9-6..commit-4-8 &&
+		cat >expect <<-\EOF &&
+		commit-5-5 commit-1-1
+		EOF
+		run_all_modes git ahead-behind --contains \
+			commit-5-5..commit-1-1 commit-5-5..commit-9-9
+	'
+}
+
+
+test_ahead_behind_contains () {
+	test_expect_success "ahead-behind--contains($1):all" '
+		cat >input <<-\EOF &&
+		commit-1-1
+		commit-2-4
+		commit-4-2
+		commit-4-4
+		EOF
+		cat >expect <<-\EOF &&
+		commit-5-5 commit-1-1
+		commit-5-5 commit-2-4
+		commit-5-5 commit-4-2
+		commit-5-5 commit-4-4
+		EOF
+		run_all_modes git ahead-behind --contains --base=commit-5-5 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind--contains($1):some" '
+		cat >input <<-\EOF &&
+		commit-1-1
+		commit-5-3
+		commit-4-8
+		commit-9-9
+		EOF
+		cat >expect <<-\EOF &&
+		commit-9-6 commit-1-1
+		commit-9-6 commit-5-3
+		EOF
+		run_all_modes git ahead-behind --contains --base=commit-9-6 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind--contains($1):some, reordered" '
+		cat >input <<-\EOF &&
+		commit-4-8
+		commit-5-3
+		commit-9-9
+		commit-1-1
+		EOF
+		cat >expect <<-\EOF &&
+		commit-9-6 commit-5-3
+		commit-9-6 commit-1-1
+		EOF
+		run_all_modes git ahead-behind --contains --base=commit-9-6 \
+			--stdin
+	'
+
+	test_expect_success "ahead-behind--contains($1):none" '
+		cat >input <<-\EOF &&
+		commit-7-5
+		commit-4-8
+		commit-9-9
+		EOF
+		>expect &&
+		run_all_modes git ahead-behind --contains --base=commit-8-4 \
+			--stdin
+	'
+}
+
+test_ahead_behind graph
+test_ahead_behind_contains graph
+
 test_done

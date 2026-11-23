@@ -1,0 +1,55 @@
+git-ahead-behind(1)
+===================
+
+NAME
+----
+git-ahead-behind - Count the commits that tips are ahead of and behind bases
+
+
+SYNOPSIS
+--------
+[verse]
+'git ahead-behind' [--base=<base>] [--ignore-missing] [--contains]
+		 (--stdin | [<base>..]<tip>...)
+
+DESCRIPTION
+-----------
+
+For each `<tip>`, print a line `<tip> <ahead> <behind>`, where `<ahead>`
+is the number of commits reachable from `<tip>` but not from its base,
+and `<behind>` the number of commits reachable from its base but not
+from `<tip>`. A tip given as `<base>..<tip>` is compared to that base,
+and any other one to the `--base` commit. All pairs are counted in one
+walk, which makes this faster than one `git rev-list --count
+--left-right` per tip when there are many of them.
+
+This command is experimental. Its interface may change, and it may be
+removed in favor of the `%(ahead-behind:<committish>)` atom of
+linkgit:git-for-each-ref[1].
+
+OPTIONS
+-------
+
+-b <base>::
+--base=<base>::
+	The commit to compare tips that do not name a base of their own
+	to. Defaults to `HEAD`.
+
+--ignore-missing::
+	Skip tips and bases that do not name a commit instead of dying.
+
+--contains::
+	Instead of the counts, print a line `<base> <tip>` for each tip
+	that its base reaches, that is, each tip that is 0 commits ahead.
+
+--stdin::
+	Read the tips from standard input, one per line in the same forms
+	as on the command line, up to the first empty line.
+
+SEE ALSO
+--------
+linkgit:git-for-each-ref[1], linkgit:git-rev-list[1]
+
+GIT
+---
+Part of the linkgit:git[1] suite
