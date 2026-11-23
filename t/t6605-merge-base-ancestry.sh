@@ -9,7 +9,9 @@ test_description='ancestry-store merge bases: git merge-base with and without th
 # Take full control of when the commit-graph (and its ancestry store) is written.
 GIT_TEST_COMMIT_GRAPH=0
 GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS=0
+GIT_TEST_COMMIT_GRAPH_ANCESTRY=0
 export GIT_TEST_COMMIT_GRAPH GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS
+export GIT_TEST_COMMIT_GRAPH_ANCESTRY
 
 # Several minimal topologies in one repo, each under its own refs/<ns>/ prefix,
 # then a single ancestry store covering them all.

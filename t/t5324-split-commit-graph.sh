@@ -7,6 +7,7 @@ test_description='split commit graph'
 
 GIT_TEST_COMMIT_GRAPH=0
 GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS=0
+GIT_TEST_COMMIT_GRAPH_ANCESTRY=0
 
 test_expect_success 'setup repo' '
 	git init &&

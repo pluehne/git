@@ -9,7 +9,9 @@ test_description='commit-graph ancestry store: builder, format, verify, split, c
 # Take full control of when graphs (and the ancestry store) are written.
 GIT_TEST_COMMIT_GRAPH=0
 GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS=0
+GIT_TEST_COMMIT_GRAPH_ANCESTRY=0
 export GIT_TEST_COMMIT_GRAPH GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS
+export GIT_TEST_COMMIT_GRAPH_ANCESTRY
 
 graphdir=".git/objects/info/commit-graphs"
 

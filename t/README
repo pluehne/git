@@ -399,6 +399,11 @@ commit-graph write to compute and write changed path Bloom filters for
 every 'git commit-graph write', as if the `--changed-paths` option was
 passed in.
 
+GIT_TEST_COMMIT_GRAPH_ANCESTRY=<boolean>, when true, makes
+commitGraph.writeAncestry and commitGraph.readAncestry default to true,
+so that every commit-graph write also writes the ancestry store and
+readers use it.
+
 GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=<boolean>, when true, makes
 'git commit-graph verify --ancestry' re-derive every commit's ancestry
 vector from its checkpoints and merge-deltas and cross-check it against

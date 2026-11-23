@@ -34,6 +34,7 @@ void prepare_repo_settings(struct repository *r)
 	const char *strval;
 	int manyfiles;
 	int read_changed_paths;
+	int test_ancestry;
 	unsigned long ulongval;
 
 	if (!r->gitdir)
@@ -70,10 +71,11 @@ void prepare_repo_settings(struct repository *r)
 	repo_cfg_int(r, "commitgraph.changedpathsversion",
 		     &r->settings.commit_graph_changed_paths_version,
 		     read_changed_paths ? -1 : 0);
+	test_ancestry = git_env_bool("GIT_TEST_COMMIT_GRAPH_ANCESTRY", 0);
 	repo_cfg_bool(r, "commitgraph.writeancestry",
-		      &r->settings.commit_graph_write_ancestry, 0);
+		      &r->settings.commit_graph_write_ancestry, test_ancestry);
 	repo_cfg_bool(r, "commitgraph.readancestry",
-		      &r->settings.commit_graph_read_ancestry, 0);
+		      &r->settings.commit_graph_read_ancestry, test_ancestry);
 	repo_cfg_bool(r, "gc.writecommitgraph", &r->settings.gc_write_commit_graph, 1);
 	repo_cfg_bool(r, "fetch.writecommitgraph", &r->settings.fetch_write_commit_graph, 0);
 

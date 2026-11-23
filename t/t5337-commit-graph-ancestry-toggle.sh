@@ -14,7 +14,9 @@ maintenance run.'
 # Take full control of when the commit-graph (and its ancestry store) is written.
 GIT_TEST_COMMIT_GRAPH=0
 GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS=0
+GIT_TEST_COMMIT_GRAPH_ANCESTRY=0
 export GIT_TEST_COMMIT_GRAPH GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS
+export GIT_TEST_COMMIT_GRAPH_ANCESTRY
 
 # no_ancestry_datum <trace2-event-file>
 #
