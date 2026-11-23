@@ -334,6 +334,8 @@ libgit_sources = [
   'color.c',
   'column.c',
   'combine-diff.c',
+  'commit-graph-ancestry.c',
+  'commit-graph-ancestry-write.c',
   'commit-graph.c',
   'commit-reach.c',
   'commit.c',

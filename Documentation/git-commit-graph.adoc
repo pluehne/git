@@ -12,7 +12,7 @@ SYNOPSIS
 'git commit-graph verify' [--object-dir <dir>] [--shallow] [--[no-]progress]
 'git commit-graph write' [--object-dir <dir>] [--append]
 			[--split[=<strategy>]] [--reachable | --stdin-packs | --stdin-commits]
-			[--changed-paths] [--[no-]max-new-filters <n>] [--[no-]progress]
+			[--changed-paths] [--[no-]ancestry] [--[no-]max-new-filters <n>] [--[no-]progress]
 			<split-options>
 
 
@@ -72,6 +72,22 @@ for getting history of a directory or a file with `git log -- <path>`. If
 this option is given, future commit-graph writes will automatically assume
 that this option was intended. Use `--no-changed-paths` to stop storing this
 data. `--changed-paths` is implied by config `commitGraph.changedPaths=true`.
++
+With the `--ancestry` option, also write the ancestry store of the
+commit-graph, which can answer merge-base queries without walking
+history; see
+linkgit:gitformat-commit-graph-ancestry[5]. The store requires corrected
+commit dates (`commitGraph.generationVersion=2`, the default) and favors
+the commits that `HEAD`, branches, and tags reach. Each write builds
+the store of the top layer of the commit-graph, which covers all of its
+layers; the stores of the layers below are kept as long as their layers
+are.
+Like the commit-graph layers themselves, layers that come from an
+alternate object directory come with that directory's stores, and are
+not given stores of this repository's own.
+A history so wide that its store would take more than 256 bytes of
+checkpoints and merge-deltas per commit of the layer, and more than
+1 MiB in all, gets no store, and queries walk instead.
 +
 With the `--max-new-filters=<n>` option, generate at most `n` new Bloom
 filters (if `--changed-paths` is specified). If `n` is `-1`, no limit is

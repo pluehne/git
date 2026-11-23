@@ -1,3 +1,10 @@
+commitGraph.ancestryCheckpointSpacing::
+	The number of walk-parent steps between checkpoints in the
+	commit-graph ancestry store: larger values make the store smaller
+	and its reads slower. Takes effect for stores written from then
+	on. Values below 1 are ignored, and values above 65536 count as
+	65536. Defaults to 2048.
+
 commitGraph.generationVersion::
 	Specifies the type of generation number version to use when writing
 	or reading the commit-graph file. If version 1 is specified, then

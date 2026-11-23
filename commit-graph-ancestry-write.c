@@ -1,0 +1,1791 @@
+#include "git-compat-util.h"
+#include "config.h"
+#include "csum-file.h"
+#include "dir.h"
+#include "gettext.h"
+#include "hash.h"
+#include "hex.h"
+#include "lockfile.h"
+#include "commit.h"
+#include "object.h"
+#include "commit-graph.h"
+#include "commit-graph-ancestry.h"
+#include "commit-graph-ancestry-internal.h"
+#include "odb.h"
+#include "odb/source.h"
+#include "path.h"
+#include "progress.h"
+#include "refs.h"
+#include "trace2.h"
+#include "varint.h"
+#include "chunk-format.h"
+#include "repo-settings.h"
+#include "repository.h"
+#include "strbuf.h"
+#include "write-or-die.h"
+
+struct ancestry_bit_writer {
+	struct hashfile *f;
+	uint64_t acc;
+	unsigned n;
+};
+
+static void ancestry_write_bits(struct ancestry_bit_writer *w, uint64_t value,
+				unsigned bits)
+{
+	w->acc = w->acc << bits | value;
+	for (w->n += bits; w->n >= 8; w->n -= 8)
+		hashwrite_u8(w->f, w->acc >> (w->n - 8));
+}
+
+static void ancestry_flush_bits(struct ancestry_bit_writer *w)
+{
+	if (w->n)
+		hashwrite_u8(w->f, w->acc << (8 - w->n));
+}
+
+/*
+ * Every FULL_SPACING-th checkpoint along a walk-parent path is full; the
+ * others are deltas against their predecessor.
+ */
+#define GRAPH_ANCESTRY_FULL_SPACING 4
+
+/*
+ * Sort keys by generation, then commit date, then position. Commits that tie
+ * on both are unrelated, so the position only makes the order deterministic.
+ */
+struct gen_sort_key {
+	timestamp_t gen;
+	timestamp_t date;
+	uint32_t pos;
+};
+
+static int gen_sort_key_cmp(const void *va, const void *vb)
+{
+	const struct gen_sort_key *a = va, *b = vb;
+
+	if (a->gen != b->gen)
+		return a->gen < b->gen ? -1 : 1;
+	if (a->date != b->date)
+		return a->date < b->date ? -1 : 1;
+	return a->pos < b->pos ? -1 : a->pos > b->pos;
+}
+
+/*
+ * Default checkpoint spacing K: every commit's ancestry vector is recoverable
+ * within K walk-parent steps. A larger K makes the store smaller and the
+ * deepest reconstruction slower. See commitGraph.ancestryCheckpointSpacing.
+ */
+#define GRAPH_ANCESTRY_CHECKPOINT_SPACING 2048
+/*
+ * A wider spacing would let a store without checkpoints, whose reads walk to
+ * the roots and lose to the classic walk, pass for a valid one.
+ */
+#define GRAPH_ANCESTRY_MAX_CHECKPOINT_SPACING 65536
+
+/* Remove chain k's entry, if any. */
+static void ancestry_vec_remove(struct ancestry_vec *v, uint32_t k)
+{
+	size_t lo = ancestry_vec_lower_bound(v, k);
+
+	if (lo == v->nr || v->key[lo] != k)
+		return;
+	MOVE_ARRAY(v->key + lo, v->key + lo + 1, v->nr - lo - 1);
+	MOVE_ARRAY(v->val + lo, v->val + lo + 1, v->nr - lo - 1);
+	v->nr--;
+}
+
+/* Append a vector's payload of (gap, value) varint pairs to sb. */
+static void ancestry_vec_encode_buf(struct strbuf *sb,
+				    const struct ancestry_vec *v)
+{
+	uint32_t prev = 0;
+
+	for (uint32_t i = 0; i < v->nr; i++) {
+		uint32_t gap = i ? v->key[i] - prev - 1 : v->key[i];
+		unsigned char buf[16];
+		int len = encode_varint(gap, buf);
+
+		len += encode_varint(v->val[i], buf + len);
+		strbuf_add(sb, buf, len);
+		prev = v->key[i];
+	}
+}
+
+/*
+ * During a build, a vector is a shared, immutable anchor, the vector of its
+ * nearest checkpoint, plus a small patch of entries above it, so that copies
+ * cost the size of the patch rather than the width. Before its first
+ * checkpoint, a vector has no anchor.
+ */
+static void anchored_release(struct anchored_vec *v)
+{
+	ancestry_vec_unref(v->patch);
+	ancestry_vec_unref(v->anchor);	/* shared anchors survive */
+	v->patch = NULL;
+	v->anchor = NULL;
+}
+
+static void anchored_dup(struct anchored_vec *dst,
+			 const struct anchored_vec *src)
+{
+	dst->anchor = ancestry_vec_ref(src->anchor);
+	dst->anchor_chain = src->anchor_chain;
+	dst->anchor_pos = src->anchor_pos;
+	dst->patch = src->patch ? ancestry_vec_dup(src->patch)
+				: ancestry_vec_new();
+}
+
+/* Merged ascending (key, effective value) stream over anchor + patch. */
+struct anchored_iter {
+	const struct ancestry_vec *anchor, *patch;
+	uint32_t ai, pi;
+};
+
+static int anchored_iter_next(struct anchored_iter *it, uint32_t *k,
+			      uint32_t *val)
+{
+	int has_a = it->anchor && it->ai < it->anchor->nr;
+	int has_p = it->patch && it->pi < it->patch->nr;
+
+	if (!has_a && !has_p)
+		return 0;
+	if (has_p &&
+	    (!has_a || it->patch->key[it->pi] <= it->anchor->key[it->ai])) {
+		*k = it->patch->key[it->pi];
+		*val = it->patch->val[it->pi];
+		if (has_a && it->anchor->key[it->ai] == *k)
+			it->ai++;	/* patch overrides the anchor entry */
+		it->pi++;
+	} else {
+		*k = it->anchor->key[it->ai];
+		*val = it->anchor->val[it->ai];
+		it->ai++;
+	}
+	return 1;
+}
+
+/* Flatten into a fresh flat vector; patch entries exceed the anchor's. */
+static struct ancestry_vec *anchored_materialize(const struct anchored_vec *v)
+{
+	struct ancestry_vec *m;
+
+	if (!v->anchor)
+		return v->patch ? ancestry_vec_dup(v->patch)
+				: ancestry_vec_new();
+	m = ancestry_vec_dup(v->anchor);
+	if (v->patch)
+		ancestry_vec_max_into(m, v->patch, NULL, NULL);
+	return m;
+}
+
+/* Make vector b of the commit at chain position (chain, pos) v's anchor. */
+static void anchored_set_anchor(struct anchored_vec *v, struct ancestry_vec *b,
+				uint32_t chain, uint32_t pos)
+{
+	anchored_release(v);
+	v->anchor = b;
+	v->patch = ancestry_vec_new();
+	v->anchor_chain = chain;
+	v->anchor_pos = pos;
+}
+
+/*
+ * Like ancestry_vec_max_into(), over the full views of both vectors.
+ */
+static void anchored_max_into(struct anchored_vec *dst,
+			      const struct anchored_vec *src,
+			      struct ancestry_vec *merge_delta, uint64_t *sum)
+{
+	struct anchored_iter si = { src->anchor, src->patch, 0, 0 };
+	struct anchored_iter di = { dst->anchor, dst->patch, 0, 0 };
+	struct ancestry_vec *raised;
+	uint32_t sk, sv, dk, dv;
+	int hs, hd;
+
+	if (!dst->anchor && !src->anchor) {
+		ancestry_vec_max_into(dst->patch, src->patch, merge_delta, sum);
+		return;
+	}
+	raised = ancestry_vec_new();
+	hs = anchored_iter_next(&si, &sk, &sv);
+	hd = anchored_iter_next(&di, &dk, &dv);
+	while (hs) {
+		uint32_t cur;
+
+		if (hd && dk < sk) {
+			hd = anchored_iter_next(&di, &dk, &dv);
+			continue;
+		}
+		cur = (hd && dk == sk) ? dv : 0;
+		if (sv > cur) {
+			ancestry_vec_raise(raised, sk, sv);
+			ancestry_fold_raise(merge_delta, sum, sk, sv, cur);
+		}
+		if (hd && dk == sk)
+			hd = anchored_iter_next(&di, &dk, &dv);
+		hs = anchored_iter_next(&si, &sk, &sv);
+	}
+	ancestry_vec_max_into(dst->patch, raised, NULL, NULL);
+	ancestry_vec_unref(raised);
+}
+
+/*
+ * State for building checkpoints and merge-deltas in one pass in generation
+ * order. A commit's vector is the elementwise maximum of its parents', with
+ * its own chain raised to its position. A checkpoint encodes it, a merge
+ * records what its other parents add, and it is freed after its last child.
+ */
+struct ancestry_checkpoint {
+	uint32_t pos;
+	uint32_t pred;		/* predecessor of a delta, or NO_CHECKPOINT */
+	uint32_t depth;		/* deltas since the last full checkpoint */
+	uint32_t nr;		/* entries in the payload */
+	uint32_t len;		/* payload bytes */
+	size_t offset;		/* in full_bytes or delta_bytes */
+};
+
+/* A merge-delta, encoded at merge_delta_bytes + offset. */
+struct ancestry_merge_delta {
+	uint32_t pos, len;
+	size_t offset;
+};
+
+/*
+ * A commit's open chain ends: the chains, other than its own, whose tips it
+ * reaches, as (chain, tip position) pairs. Children share their parent's list.
+ */
+struct ancestry_chain_ends {
+	uint32_t refcnt, nr;
+	uint32_t e[FLEX_ARRAY];
+};
+
+/* The state of the chain assignment, see ancestry_choose_chain(). */
+struct ancestry_chains {
+	uint32_t nr, alloc;
+	uint32_t *tip_pos;	/* per chain: the position of its tip */
+	uint32_t *tip;		/* per chain: its tip, if known */
+	uint32_t *seen;		/* per chain: 1 + its last listing commit */
+	/* per commit: one more than the child its chain is kept for, or 0 */
+	uint32_t *reserved_for;
+	uint8_t *tier;		/* 1 HEAD, 2 branches and tags, 3 the rest */
+	uint8_t *chain_tier;	/* per chain: the tier of its tip */
+	uint32_t *buf;		/* the chain ends of the current commit */
+};
+
+/* What the children of a commit still have to read. */
+struct ancestry_frontier_entry {
+	struct anchored_vec v;
+	struct ancestry_chain_ends *ends;
+	uint32_t depth;			/* steps since the last checkpoint */
+	uint32_t last_checkpoint;	/* the nearest checkpoint */
+};
+
+/*
+ * The frontier: the commits whose children have yet to read them, by
+ * position. A commit leaves it once its last child has read it.
+ */
+struct ancestry_frontier {
+	struct ancestry_frontier_entry **entry;
+	uint32_t nr;
+};
+
+struct ancestry_build {
+	struct ancestry_frontier frontier;
+
+	struct ancestry_checkpoint *checkpoints;	/* in build order */
+	uint32_t num_checkpoints, checkpoints_alloc;
+	struct strbuf full_bytes, delta_bytes;
+
+	/* per-merge diffs vs walk parent, encoded as they are produced */
+	struct ancestry_merge_delta *merge_deltas;
+	uint32_t num_merge_deltas, merge_deltas_alloc;
+	struct strbuf merge_delta_bytes;
+};
+#define ANCESTRY_BUILD_INIT { \
+	.full_bytes = STRBUF_INIT, \
+	.delta_bytes = STRBUF_INIT, \
+	.merge_delta_bytes = STRBUF_INIT, \
+}
+
+/* Why a store was not written, which writes trace as "write-fallback". */
+enum ancestry_write_reason {
+	ANCESTRY_WRITE_OK = 0,
+	ANCESTRY_WRITE_INVALID_GRAPH,
+	ANCESTRY_WRITE_NON_MONOTONIC,
+	ANCESTRY_WRITE_NO_CORRECTED_DATES,
+	ANCESTRY_WRITE_CHAIN_TOO_LONG,
+	ANCESTRY_WRITE_CHUNKS_TOO_LARGE,
+	ANCESTRY_WRITE_TOO_WIDE,
+	ANCESTRY_WRITE_LOCK_HELD,
+	ANCESTRY_WRITE_UNWRITABLE,
+};
+
+struct ancestry_write_context {
+	struct repository *r;
+	struct commit_graph *g;
+	enum ancestry_write_reason fallback_reason; /* why the write failed */
+	uint32_t num_commits;
+
+	/* commitGraph.ancestry* settings */
+	uint32_t spacing;
+
+	/* the positions in generation order, and their parents */
+	uint32_t *sorted;
+	/* parent_pos[parent_start[i]..parent_start[i + 1]) are i's parents */
+	uint32_t *parent_pos, *parent_start;
+	size_t num_parent_pos;
+
+	unsigned pos_bits, chain_bits, chain_pos_bits;
+	uint32_t *chain_id, *chain_pos, *count;
+	struct ancestry_chains chains;
+	uint32_t *walk_of;	/* per position: its walk index */
+	uint32_t *at_walk;	/* per walk index: its position */
+	uint32_t *jump;		/* CONTINUE, NONE, or the walk parent's index */
+	uint32_t num_jumps;
+	unsigned char *walk_flags;
+	uint32_t num_chains;
+	uint32_t *run_end, *chain_positions;
+	struct ancestry_build build;
+	/* checkpoints and merge-deltas in walk order, and their data's size */
+	uint32_t *full_order, *delta_order, *merge_delta_order;
+	uint32_t num_full, num_delta;
+	uint64_t full_size, delta_size, merge_delta_size;
+	struct progress *progress;
+	uint64_t progress_cnt;
+	unsigned report_progress:1;
+};
+
+static int ancestry_checkpoint_spacing(struct repository *r)
+{
+	int spacing = 0;
+
+	repo_config_get_int(r, "commitgraph.ancestrycheckpointspacing",
+			    &spacing);
+	if (spacing > GRAPH_ANCESTRY_MAX_CHECKPOINT_SPACING)
+		return GRAPH_ANCESTRY_MAX_CHECKPOINT_SPACING;
+	if (spacing >= 1)
+		return spacing;
+	return GRAPH_ANCESTRY_CHECKPOINT_SPACING;
+}
+
+/*
+ * Take a checkpoint at `pos` of a vector materialized as full and encode it,
+ * every GRAPH_ANCESTRY_FULL_SPACING-th along a walk-parent path in full, the
+ * others as delta, its entries above the checkpoint pred. Returns its index.
+ */
+static uint32_t ancestry_push_checkpoint(struct ancestry_build *build,
+					 uint32_t pos,
+					 const struct ancestry_vec *delta,
+					 const struct ancestry_vec *full,
+					 uint32_t pred)
+{
+	struct ancestry_checkpoint *checkpoint;
+	const struct ancestry_vec *payload = full;
+	struct strbuf *sb = &build->full_bytes;
+	uint32_t depth = 0;
+
+	if (pred != GRAPH_ANCESTRY_NO_CHECKPOINT &&
+	    build->checkpoints[pred].depth + 1 < GRAPH_ANCESTRY_FULL_SPACING) {
+		depth = build->checkpoints[pred].depth + 1;
+		payload = delta;
+		sb = &build->delta_bytes;
+	} else {
+		pred = GRAPH_ANCESTRY_NO_CHECKPOINT;
+	}
+
+	ALLOC_GROW(build->checkpoints, build->num_checkpoints + 1,
+		   build->checkpoints_alloc);
+	checkpoint = &build->checkpoints[build->num_checkpoints];
+	checkpoint->pos = pos;
+	checkpoint->pred = pred;
+	checkpoint->depth = depth;
+	checkpoint->nr = payload->nr;
+	checkpoint->offset = sb->len;
+	ancestry_vec_encode_buf(sb, payload);
+	checkpoint->len = sb->len - checkpoint->offset;
+	return build->num_checkpoints++;
+}
+
+/* Encode merge-delta v of the commit at `pos`, and release v. */
+static void ancestry_push_merge_delta(struct ancestry_build *build,
+				      uint32_t pos,
+				      struct ancestry_vec *v)
+{
+	struct ancestry_merge_delta *merge_delta;
+
+	ALLOC_GROW(build->merge_deltas, build->num_merge_deltas + 1,
+		   build->merge_deltas_alloc);
+	merge_delta = &build->merge_deltas[build->num_merge_deltas++];
+	merge_delta->pos = pos;
+	merge_delta->offset = build->merge_delta_bytes.len;
+	ancestry_vec_encode_buf(&build->merge_delta_bytes, v);
+	merge_delta->len = build->merge_delta_bytes.len - merge_delta->offset;
+	ancestry_vec_unref(v);
+}
+
+static void ancestry_chain_ends_unref(struct ancestry_chain_ends *l)
+{
+	if (l && !--l->refcnt)
+		free(l);
+}
+
+static struct ancestry_frontier_entry *ancestry_frontier_get(
+	struct ancestry_frontier *f, uint32_t pos)
+{
+	return f->entry[pos];
+}
+
+static struct ancestry_frontier_entry *ancestry_frontier_add(
+	struct ancestry_frontier *f, uint32_t pos)
+{
+	struct ancestry_frontier_entry *e;
+
+	CALLOC_ARRAY(e, 1);
+	e->last_checkpoint = GRAPH_ANCESTRY_NO_CHECKPOINT;
+	f->entry[pos] = e;
+	return e;
+}
+
+static void ancestry_frontier_remove(struct ancestry_frontier *f, uint32_t pos)
+{
+	struct ancestry_frontier_entry *e = f->entry[pos];
+
+	if (!e)
+		return;
+	anchored_release(&e->v);
+	ancestry_chain_ends_unref(e->ends);
+	free(e);
+	f->entry[pos] = NULL;
+}
+
+static void ancestry_frontier_release(struct ancestry_frontier *f)
+{
+	for (uint32_t pos = 0; pos < f->nr; pos++)
+		ancestry_frontier_remove(f, pos);
+	free(f->entry);
+	memset(f, 0, sizeof(*f));
+}
+
+/* The frontier entry of parent position pos. */
+static struct ancestry_frontier_entry *ancestry_frontier_parent(
+	struct ancestry_write_context *ctx, uint32_t pos)
+{
+	struct ancestry_frontier_entry *e =
+		ancestry_frontier_get(&ctx->build.frontier, pos);
+
+	if (!e)
+		BUG("parent %"PRIu32" is not on the frontier", pos);
+	return e;
+}
+
+/*
+ * Fold the parents of merge i other than walk_parent into v, and record what
+ * they add in merge_delta, if not NULL, and *vsum.
+ */
+static void ancestry_fold_other_parents(struct ancestry_write_context *ctx,
+				       uint32_t i, uint32_t walk_parent,
+				       struct anchored_vec *v,
+				       struct ancestry_vec *merge_delta,
+				       uint64_t *vsum)
+{
+	const uint32_t *parent_pos = ctx->parent_pos;
+	uint32_t from = ctx->parent_start[i], to = ctx->parent_start[i + 1];
+
+	for (uint32_t j = from; j < to; j++) {
+		uint32_t other = parent_pos[j];
+
+		if (other == walk_parent)
+			continue;
+		/* A parent the vector reaches adds nothing. */
+		if (anchored_get(v, ctx->chain_id[other]) >=
+		    ctx->chain_pos[other])
+			continue;
+		anchored_max_into(v, &ancestry_frontier_parent(ctx, other)->v,
+				  merge_delta, vsum);
+	}
+}
+
+/*
+ * The parent of commit i with the most ancestors, the first on ties. Walks
+ * and merge-deltas follow it, so a merge-delta holds what the others add.
+ */
+static uint32_t ancestry_walk_parent(struct ancestry_write_context *ctx,
+				     uint32_t i)
+{
+	uint32_t from = ctx->parent_start[i], to = ctx->parent_start[i + 1];
+	uint32_t best = GRAPH_ANCESTRY_WALK_NONE, best_count = 0;
+
+	for (uint32_t j = from; j < to; j++) {
+		uint32_t pp = ctx->parent_pos[j];
+		uint32_t c = ctx->count[pp];
+
+		if (best == GRAPH_ANCESTRY_WALK_NONE || c > best_count) {
+			best = pp;
+			best_count = c;
+		}
+	}
+	return best;
+}
+
+/*
+ * A commit continues a chain whose tip it reaches, if any, else it starts one.
+ * The candidates are the parents' chains, then at most this many open chain
+ * ends behind them; an end is open while its chain's tip has not moved.
+ */
+#define GRAPH_ANCESTRY_CHAIN_ENDS 1024
+
+static struct ancestry_chain_ends *ancestry_chain_ends_new(const uint32_t *e,
+							   uint32_t nr)
+{
+	struct ancestry_chain_ends *l;
+
+	if (!nr)
+		return NULL;
+	l = xmalloc(st_add(sizeof(*l), st_mult(2 * sizeof(uint32_t), nr)));
+	l->refcnt = 1;
+	l->nr = nr;
+	COPY_ARRAY(l->e, e, 2 * nr);
+	return l;
+}
+
+struct ancestry_tier_seed {
+	struct ancestry_write_context *ctx;
+	uint8_t tier;
+};
+
+static int ancestry_seed_tier(const struct reference *ref, void *data)
+{
+	struct ancestry_tier_seed *seed = data;
+	struct ancestry_chains *c = &seed->ctx->chains;
+	struct object_id oid;
+	uint32_t pos;
+
+	/* Peel only what is not a commit, as peeling reads the object. */
+	if (!search_commit_pos_in_graph(ref->oid, seed->ctx->g, &pos) &&
+	    (reference_get_peeled_oid(seed->ctx->r, ref, &oid) ||
+	     !search_commit_pos_in_graph(&oid, seed->ctx->g, &pos)))
+		return 0;
+	if (seed->tier < c->tier[pos])
+		c->tier[pos] = seed->tier;
+	return 0;
+}
+
+/*
+ * Rank commits by the refs that reach them: 1 for HEAD, 2 for branches and
+ * tags, 3 for the rest. A commit continues no chain whose tip is in a better
+ * tier, so that often-queried commits share few chains with the rest.
+ */
+static void ancestry_chains_tier(struct ancestry_write_context *ctx)
+{
+	struct ancestry_chains *c = &ctx->chains;
+	struct ref_store *refs = get_main_ref_store(ctx->r);
+	struct ancestry_tier_seed seed = { ctx, 1 };
+
+	ALLOC_ARRAY(c->tier, ctx->num_commits);
+	memset(c->tier, 3, ctx->num_commits);
+	refs_head_ref(refs, ancestry_seed_tier, &seed);
+	seed.tier = 2;
+	refs_for_each_branch_ref(refs, ancestry_seed_tier, &seed);
+	refs_for_each_tag_ref(refs, ancestry_seed_tier, &seed);
+	for (uint32_t i = ctx->num_commits; i--; ) {
+		uint32_t pos = ctx->sorted[i];
+
+		for (uint32_t j = ctx->parent_start[i];
+		     j < ctx->parent_start[i + 1]; j++) {
+			uint32_t p = ctx->parent_pos[j];
+
+			if (c->tier[pos] < c->tier[p])
+				c->tier[p] = c->tier[pos];
+		}
+	}
+}
+
+/*
+ * Reserve each commit's chain for its first-parent child with the longest
+ * first-parent line ahead, the earliest on ties, so that a side branch that
+ * starts first does not take the chain of the line that goes on.
+ */
+static void ancestry_chains_reserve(struct ancestry_write_context *ctx)
+{
+	struct ancestry_chains *c = &ctx->chains;
+	uint32_t *ahead;
+
+	CALLOC_ARRAY(ahead, ctx->num_commits);
+	CALLOC_ARRAY(c->reserved_for, ctx->num_commits);
+	for (uint32_t i = ctx->num_commits; i--; ) {
+		uint32_t pos = ctx->sorted[i], p, kept;
+
+		if (ctx->parent_start[i] == ctx->parent_start[i + 1])
+			continue;
+		p = ctx->parent_pos[ctx->parent_start[i]];
+		kept = c->reserved_for[p];
+		/* The child in the best tier comes first. */
+		if (kept && c->tier[pos] != c->tier[kept - 1]) {
+			if (c->tier[pos] > c->tier[kept - 1])
+				continue;
+		} else if (ahead[pos] + 1 < ahead[p]) {
+			continue;
+		}
+		ahead[p] = ahead[pos] + 1;
+		c->reserved_for[p] = pos + 1;
+	}
+	free(ahead);
+}
+
+/* Start the chain assignment. */
+static void ancestry_chains_init(struct ancestry_write_context *ctx)
+{
+	struct ancestry_chains *c = &ctx->chains;
+
+	ALLOC_ARRAY(ctx->chain_id, ctx->num_commits);
+	ALLOC_ARRAY(ctx->chain_pos, ctx->num_commits);
+	ALLOC_ARRAY(c->buf, 2 * GRAPH_ANCESTRY_CHAIN_ENDS);
+	ancestry_chains_tier(ctx);
+	ancestry_chains_reserve(ctx);
+}
+
+static void ancestry_chains_release(struct ancestry_chains *c)
+{
+	free(c->tip_pos);
+	free(c->tip);
+	free(c->seen);
+	free(c->reserved_for);
+	free(c->tier);
+	free(c->chain_tier);
+	free(c->buf);
+	memset(c, 0, sizeof(*c));
+}
+
+/*
+ * Whether the commit at pos may continue chain k: the chain is not kept for
+ * another child, and its tip is in the commit's tier.
+ */
+static int ancestry_chain_free_for(const struct ancestry_chains *c, uint32_t k,
+				   uint32_t pos)
+{
+	if (c->chain_tier[k] < c->tier[pos])
+		return 0;
+	return c->tip[k] == UINT32_MAX ||
+	       !c->reserved_for[c->tip[k]] ||
+	       c->reserved_for[c->tip[k]] == pos + 1;
+}
+
+/* Make the commit at pos the new tip of chain k. */
+static void ancestry_chain_extend(struct ancestry_write_context *ctx,
+				  uint32_t k, uint32_t pos)
+{
+	struct ancestry_chains *c = &ctx->chains;
+
+	ctx->chain_id[pos] = k;
+	ctx->chain_pos[pos] = ++c->tip_pos[k];
+	c->tip[k] = pos;
+	c->chain_tier[k] = c->tier[pos];
+}
+
+/*
+ * Offer chain k, open if its tip is at position `at`, to the commit with index
+ * i at position pos: the first open chain not reserved for another child
+ * becomes its chain, the others its chain ends.
+ */
+static void ancestry_chain_offer(struct ancestry_chains *c, uint32_t i,
+				 uint32_t pos, uint32_t k, uint32_t at,
+				 uint32_t *chosen, uint32_t *n)
+{
+	if (*n == GRAPH_ANCESTRY_CHAIN_ENDS || c->tip_pos[k] != at ||
+	    c->seen[k] == i + 1)
+		return;
+	c->seen[k] = i + 1;
+	if (!ancestry_chain_free_for(c, k, pos))
+		return;
+	if (*chosen == UINT32_MAX) {
+		*chosen = k;
+		return;
+	}
+	c->buf[2 * *n] = k;
+	c->buf[2 * *n + 1] = at;
+	(*n)++;
+}
+
+/* The index of the j-th parent to visit, the walk parent w swapped first. */
+static uint32_t ancestry_walk_first(uint32_t j, uint32_t w)
+{
+	return j == 0 ? w : j == w ? 0 : j;
+}
+
+/* The chain ends a parent on the frontier keeps, if any. */
+static struct ancestry_chain_ends *ancestry_parent_ends(
+	struct ancestry_write_context *ctx, uint32_t pos)
+{
+	struct ancestry_frontier_entry *e =
+		ancestry_frontier_get(&ctx->build.frontier, pos);
+
+	return e ? e->ends : NULL;
+}
+
+static uint32_t ancestry_chain_new(struct ancestry_chains *c)
+{
+	if (c->nr == c->alloc) {
+		c->alloc = alloc_nr(c->alloc);
+		REALLOC_ARRAY(c->tip_pos, c->alloc);
+		REALLOC_ARRAY(c->tip, c->alloc);
+		REALLOC_ARRAY(c->seen, c->alloc);
+		REALLOC_ARRAY(c->chain_tier, c->alloc);
+	}
+	c->tip_pos[c->nr] = 0;
+	c->seen[c->nr] = 0;
+	return c->nr++;
+}
+
+/*
+ * Choose the chain of the commit with index i at position pos, fill its
+ * coordinates, and set *ends to the chain ends it keeps for its children.
+ * Returns the chain.
+ */
+static uint32_t ancestry_choose_chain(struct ancestry_write_context *ctx,
+				      uint32_t i, uint32_t pos,
+				      uint32_t walk_parent,
+				      struct ancestry_chain_ends **ends)
+{
+	struct ancestry_chains *c = &ctx->chains;
+	const uint32_t *parent = ctx->parent_pos + ctx->parent_start[i];
+	uint32_t nparents = ctx->parent_start[i + 1] - ctx->parent_start[i];
+	uint32_t chosen = UINT32_MAX, n = 0, w = 0;
+
+	if (nparents == 1) {
+		uint32_t k = ctx->chain_id[parent[0]];
+
+		if (c->tip_pos[k] == ctx->chain_pos[parent[0]] &&
+		    ancestry_chain_free_for(c, k, pos)) {
+			ancestry_chain_extend(ctx, k, pos);
+			*ends = ancestry_parent_ends(ctx, parent[0]);
+			if (*ends)
+				(*ends)->refcnt++;
+			return k;
+		}
+	}
+
+	while (w < nparents && parent[w] != walk_parent)
+		w++;
+
+	/*
+	 * A merge continues the chain of a branch it merges, which its
+	 * merge-delta then leaves out, and gives up the chain kept for it.
+	 */
+	for (uint32_t j = 1; j < nparents && chosen == UINT32_MAX; j++) {
+		uint32_t p = parent[ancestry_walk_first(j, w)];
+
+		ancestry_chain_offer(c, i, pos, ctx->chain_id[p],
+				     ctx->chain_pos[p], &chosen, &n);
+	}
+	if (chosen != UINT32_MAX && c->reserved_for[parent[0]] == pos + 1)
+		c->reserved_for[parent[0]] = 0;
+
+	/* Else a chain kept for this commit comes first. */
+	if (nparents && c->reserved_for[parent[0]] == pos + 1)
+		ancestry_chain_offer(c, i, pos, ctx->chain_id[parent[0]],
+				     ctx->chain_pos[parent[0]], &chosen, &n);
+
+	for (uint32_t j = 0; j < nparents; j++) {
+		uint32_t p = parent[ancestry_walk_first(j, w)];
+
+		ancestry_chain_offer(c, i, pos, ctx->chain_id[p],
+				     ctx->chain_pos[p], &chosen, &n);
+	}
+	for (uint32_t j = 0; j < nparents; j++) {
+		const struct ancestry_chain_ends *l =
+			ancestry_parent_ends(ctx, parent[ancestry_walk_first(j, w)]);
+
+		for (uint32_t t = 0; l && t < l->nr; t++)
+			ancestry_chain_offer(c, i, pos, l->e[2 * t],
+					     l->e[2 * t + 1], &chosen, &n);
+	}
+
+	if (chosen == UINT32_MAX)
+		chosen = ancestry_chain_new(c);
+	ancestry_chain_extend(ctx, chosen, pos);
+	*ends = ancestry_chain_ends_new(c->buf, n);
+	return chosen;
+}
+
+/*
+ * Take a checkpoint of the vector v of the commit at pos on chain `own`, a
+ * delta against pred if v is anchored there, and anchor v at it. Returns the
+ * checkpoint's index.
+ */
+static uint32_t ancestry_take_checkpoint(struct ancestry_write_context *ctx,
+					 uint32_t pos, uint32_t own,
+					 struct anchored_vec *v, uint32_t pred)
+{
+	struct ancestry_build *build = &ctx->build;
+	struct ancestry_vec *checkpoint = anchored_materialize(v);
+
+	/*
+	 * Every checkpoint becomes the anchor of its descendants, so a later
+	 * checkpoint's patch is its delta against this one.
+	 */
+	if (pred != GRAPH_ANCESTRY_NO_CHECKPOINT) {
+		uint32_t ppos = build->checkpoints[pred].pos;
+
+		if (!v->anchor || v->anchor_chain != ctx->chain_id[ppos] ||
+		    v->anchor_pos != ctx->chain_pos[ppos])
+			pred = GRAPH_ANCESTRY_NO_CHECKPOINT;
+	}
+	pred = ancestry_push_checkpoint(build, pos, v->patch, checkpoint, pred);
+	anchored_set_anchor(v, checkpoint, own, ctx->chain_pos[pos]);
+	return pred;
+}
+
+/*
+ * A history too wide for the store, where merges change many chains each,
+ * gives up once its checkpoints and merge-deltas take this many bytes per
+ * commit, or the floor. Real histories take less than 10 bytes.
+ */
+#define GRAPH_ANCESTRY_PAYLOAD_PER_COMMIT 256
+#define GRAPH_ANCESTRY_PAYLOAD_FLOOR (1024 * 1024)
+
+static uint64_t ancestry_payload_budget(uint32_t nr)
+{
+	uint64_t budget = (uint64_t)nr * GRAPH_ANCESTRY_PAYLOAD_PER_COMMIT;
+
+	if (budget < GRAPH_ANCESTRY_PAYLOAD_FLOOR)
+		budget = GRAPH_ANCESTRY_PAYLOAD_FLOOR;
+	return git_env_ulong("GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET", budget);
+}
+
+static int ancestry_over_budget(struct ancestry_write_context *ctx,
+				uint64_t budget)
+{
+	const struct ancestry_build *build = &ctx->build;
+
+	if ((uint64_t)build->full_bytes.len + build->delta_bytes.len +
+	    build->merge_delta_bytes.len <= budget)
+		return 0;
+	ctx->fallback_reason = ANCESTRY_WRITE_TOO_WIDE;
+	return 1;
+}
+
+/*
+ * Build the checkpoints and merge-deltas of the `nr` commits in `sorted`, in
+ * generation order. Returns -1 to give up.
+ */
+static int ancestry_build_vectors(struct ancestry_write_context *ctx)
+{
+	struct ancestry_build *build = &ctx->build;
+	uint32_t nr = ctx->num_commits, *count = ctx->count;
+	const uint32_t *parent_start = ctx->parent_start;
+	uint32_t *children_left;
+	uint64_t budget = ancestry_payload_budget(nr);
+	int ret = 0;
+
+	CALLOC_ARRAY(build->frontier.entry, nr);
+	build->frontier.nr = nr;
+	CALLOC_ARRAY(children_left, nr);	/* unconsumed children */
+
+	/* Every parent starts with all of its children unconsumed. */
+	for (uint32_t j = 0; j < parent_start[nr]; j++)
+		children_left[ctx->parent_pos[j]]++;
+
+	ancestry_chains_init(ctx);
+
+	for (uint32_t i = 0; i < nr; i++) {
+		uint32_t pos = ctx->sorted[i];
+		uint32_t own;
+		uint32_t pfrom = parent_start[i], pto = parent_start[i + 1];
+		uint32_t nparents = pto - pfrom;
+		int is_checkpoint = 0, is_merge = nparents >= 2;
+		uint32_t walk_parent, old_own, depth = 0;
+		uint32_t pred = GRAPH_ANCESTRY_NO_CHECKPOINT;
+		uint64_t vsum;
+		struct anchored_vec v = { 0 };
+		struct ancestry_chain_ends *ends;
+		struct ancestry_vec *merge_delta = NULL;
+
+		display_progress(ctx->progress, i + 1);
+		walk_parent = nparents ? ancestry_walk_parent(ctx, i) : pos;
+
+		if (nparents == 0) {
+			v.patch = ancestry_vec_new();
+			vsum = 0;
+		} else {
+			struct ancestry_frontier_entry *parent_entry =
+				ancestry_frontier_parent(ctx, walk_parent);
+
+			/*
+			 * Every spacing-th walk-parent step from a root is a
+			 * checkpoint; roots are not. A delta checkpoint is
+			 * stored against the nearest checkpoint along the
+			 * walk-parent path.
+			 */
+			depth = parent_entry->depth + 1;
+			pred = parent_entry->last_checkpoint;
+			is_checkpoint = depth >= ctx->spacing;
+			if (is_checkpoint)
+				depth = 0;
+
+			/* Copy the walk parent's vector, and fold in the others. */
+			anchored_dup(&v, &parent_entry->v);
+			vsum = count[walk_parent];
+			if (is_merge && !is_checkpoint)
+				merge_delta = ancestry_vec_new();
+			if (is_merge)
+				ancestry_fold_other_parents(ctx, i, walk_parent,
+							    &v, merge_delta,
+							    &vsum);
+		}
+
+		/*
+		 * Choose the commit's chain and raise it. Merge-deltas leave it
+		 * out, as readers take it from the Chain chunk.
+		 */
+		own = ancestry_choose_chain(ctx, i, pos, walk_parent, &ends);
+		old_own = anchored_get(&v, own);
+		if (ctx->chain_pos[pos] > old_own) {
+			ancestry_vec_raise(v.patch, own, ctx->chain_pos[pos]);
+			ancestry_fold_raise(NULL, &vsum, own,
+					    ctx->chain_pos[pos], old_own);
+		}
+		if (merge_delta)
+			ancestry_vec_remove(merge_delta, own);
+		count[pos] = (uint32_t)vsum;
+
+		if (is_checkpoint)
+			pred = ancestry_take_checkpoint(ctx, pos, own, &v,
+							pred);
+		else if (merge_delta && merge_delta->nr)
+			ancestry_push_merge_delta(build, pos, merge_delta);
+		else
+			ancestry_vec_unref(merge_delta);
+
+		/* Release the parents whose last child was c. */
+		for (uint32_t j = pfrom; j < pto; j++) {
+			uint32_t pp = ctx->parent_pos[j];
+
+			if (children_left[pp] && --children_left[pp] == 0)
+				ancestry_frontier_remove(&build->frontier, pp);
+		}
+
+		/* Keep the state for descendants; a tip's is freed now. */
+		if (children_left[pos]) {
+			struct ancestry_frontier_entry *e =
+				ancestry_frontier_add(&build->frontier, pos);
+
+			e->v = v;
+			e->ends = ends;
+			e->depth = depth;
+			e->last_checkpoint = pred;
+		} else {
+			anchored_release(&v);
+			ancestry_chain_ends_unref(ends);
+		}
+		if (ancestry_over_budget(ctx, budget)) {
+			ret = -1;
+			goto out;
+		}
+	}
+
+out:
+	ancestry_frontier_release(&build->frontier);
+	free(children_left);
+	ancestry_chains_release(&ctx->chains);
+	return ret;
+}
+
+/*
+ * Lay out the commits in walk order: walk-parent paths from a heavy-path
+ * decomposition, each contiguous, so that a reconstruction walk reads
+ * consecutive Chain entries.
+ */
+static void ancestry_walk_order(struct ancestry_write_context *ctx)
+{
+	const uint32_t *sorted = ctx->sorted;
+	uint32_t nr = ctx->num_commits;
+	uint32_t *walk_of, *at_walk, *jump;
+	uint32_t *walk_parent, *size, *heavy, w = 0;
+
+	ALLOC_ARRAY(walk_of, nr);
+	ALLOC_ARRAY(at_walk, nr);
+	ALLOC_ARRAY(jump, nr);
+	ctx->walk_of = walk_of;
+	ctx->at_walk = at_walk;
+	ctx->jump = jump;
+	ALLOC_ARRAY(walk_parent, nr);
+	ALLOC_ARRAY(size, nr);
+	ALLOC_ARRAY(heavy, nr);
+	for (uint32_t i = 0; i < nr; i++) {
+		uint32_t l = sorted[i];
+
+		walk_parent[l] = ancestry_walk_parent(ctx, i);
+		size[l] = 1;
+		heavy[l] = GRAPH_ANCESTRY_WALK_NONE;
+	}
+	/* Children come after their parents in `sorted`. */
+	for (uint32_t i = nr; i--; ) {
+		uint32_t l = sorted[i];
+		uint32_t parent = walk_parent[l];
+
+		if (parent != GRAPH_ANCESTRY_WALK_NONE)
+			size[parent] += size[l];
+	}
+	for (uint32_t i = 0; i < nr; i++) {
+		uint32_t l = sorted[i];
+		uint32_t parent = walk_parent[l];
+
+		if (parent == GRAPH_ANCESTRY_WALK_NONE)
+			continue;
+		if (heavy[parent] == GRAPH_ANCESTRY_WALK_NONE ||
+		    size[l] > size[heavy[parent]])
+			heavy[parent] = l;
+	}
+	/* A path starts at each commit without a heavy child. */
+	for (uint32_t i = nr; i--; ) {
+		uint32_t c = sorted[i];
+
+		if (heavy[c] != GRAPH_ANCESTRY_WALK_NONE)
+			continue;
+		for (;;) {
+			uint32_t parent = walk_parent[c];
+
+			walk_of[c] = w;
+			at_walk[w++] = c;
+			if (parent == GRAPH_ANCESTRY_WALK_NONE ||
+			    heavy[parent] != c)
+				break;
+			c = parent;
+		}
+	}
+	if (w != nr)
+		BUG("walk order covers %"PRIu32" of %"PRIu32" commits", w, nr);
+	for (uint32_t l = 0; l < nr; l++) {
+		uint32_t parent = walk_parent[l];
+
+		if (parent == GRAPH_ANCESTRY_WALK_NONE)
+			jump[l] = GRAPH_ANCESTRY_WALK_NONE;
+		else
+			jump[l] = heavy[parent] == l
+				  ? GRAPH_ANCESTRY_WALK_CONTINUE
+				  : walk_of[parent];
+		if (jump[l] != GRAPH_ANCESTRY_WALK_CONTINUE)
+			ctx->num_jumps++;
+	}
+	free(walk_parent);
+	free(size);
+	free(heavy);
+}
+
+static int write_ancestry_chunk_layer(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+
+	hashwrite(f, ctx->g->oid.hash, ctx->r->hash_algo->rawsz);
+	hashwrite_be32(f, ctx->num_commits);
+	hashwrite_be32(f, 0);	/* a full build has no store below */
+	hashwrite_be32(f, ctx->spacing);
+	hashwrite_u8(f, ctx->pos_bits);
+	hashwrite_u8(f, ctx->chain_bits);
+	hashwrite_u8(f, ctx->chain_pos_bits);
+	hashwrite_u8(f, 0);
+	return 0;
+}
+
+static int write_ancestry_chunk_walk(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	struct ancestry_bit_writer w = { .f = f };
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		ancestry_write_bits(&w, ctx->walk_of[i], ctx->pos_bits);
+		display_progress(ctx->progress, ++ctx->progress_cnt);
+	}
+	ancestry_flush_bits(&w);
+	return 0;
+}
+
+static int write_ancestry_chunk_chain(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	struct ancestry_bit_writer w = { .f = f };
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		uint32_t l = ctx->at_walk[i];
+		uint64_t e = (uint64_t)ctx->chain_id[l] << ctx->chain_pos_bits |
+			     ctx->chain_pos[l];
+
+		e = e << GRAPH_ANCESTRY_WALK_FLAG_BITS | ctx->walk_flags[l];
+		if (ctx->jump[l] != GRAPH_ANCESTRY_WALK_CONTINUE)
+			e |= GRAPH_ANCESTRY_WALK_END;
+		ancestry_write_bits(&w, e, ctx->chain_bits);
+		display_progress(ctx->progress, ++ctx->progress_cnt);
+	}
+	ancestry_flush_bits(&w);
+	return 0;
+}
+
+static int write_ancestry_chunk_jump(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	struct ancestry_bit_writer w = { .f = f };
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		uint32_t l = ctx->at_walk[i];
+		uint64_t parent = ctx->jump[l];
+
+		if (parent == GRAPH_ANCESTRY_WALK_CONTINUE)
+			continue;
+		if (parent == GRAPH_ANCESTRY_WALK_NONE)
+			parent = ancestry_none(ctx->pos_bits);
+		ancestry_write_bits(&w, i, ctx->pos_bits);
+		ancestry_write_bits(&w, parent, ctx->pos_bits);
+	}
+	ancestry_flush_bits(&w);
+	return 0;
+}
+
+/* An index chunk: the walk index and end offset of each checkpoint. */
+static void ancestry_write_index(struct hashfile *f,
+				 const struct ancestry_write_context *ctx,
+				 const uint32_t *order, uint32_t n,
+				 uint32_t header)
+{
+	uint64_t end = 0;
+
+	for (uint32_t i = 0; i < n; i++) {
+		const struct ancestry_checkpoint *checkpoint =
+			&ctx->build.checkpoints[order[i]];
+
+		end += header + checkpoint->len;
+		hashwrite_be32(f, ctx->walk_of[checkpoint->pos]);
+		hashwrite_be32(f, end);
+	}
+}
+
+static int write_ancestry_chunk_full_index(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+
+	ancestry_write_index(f, ctx, ctx->full_order, ctx->num_full,
+			     GRAPH_ANCESTRY_FULL_HEADER);
+	return 0;
+}
+
+static int write_ancestry_chunk_full_data(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	const struct ancestry_build *build = &ctx->build;
+
+	for (uint32_t i = 0; i < ctx->num_full; i++) {
+		const struct ancestry_checkpoint *checkpoint =
+			&build->checkpoints[ctx->full_order[i]];
+
+		hashwrite_be32(f, checkpoint->nr);
+		hashwrite(f, build->full_bytes.buf + checkpoint->offset,
+			  checkpoint->len);
+	}
+	return 0;
+}
+
+static int write_ancestry_chunk_delta_index(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+
+	ancestry_write_index(f, ctx, ctx->delta_order, ctx->num_delta,
+			     GRAPH_ANCESTRY_DELTA_HEADER);
+	return 0;
+}
+
+static int write_ancestry_chunk_delta_data(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	const struct ancestry_build *build = &ctx->build;
+
+	for (uint32_t i = 0; i < ctx->num_delta; i++) {
+		const struct ancestry_checkpoint *checkpoint =
+			&build->checkpoints[ctx->delta_order[i]];
+
+		hashwrite_be32(f, checkpoint->nr);
+		hashwrite_be32(f, ctx->walk_of[
+			build->checkpoints[checkpoint->pred].pos]);
+		hashwrite(f, build->delta_bytes.buf + checkpoint->offset,
+			  checkpoint->len);
+	}
+	return 0;
+}
+
+static int write_ancestry_chunk_merge_delta_index(struct hashfile *f,
+						  void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	const struct ancestry_build *build = &ctx->build;
+	uint64_t end = 0;
+
+	for (uint32_t i = 0; i < build->num_merge_deltas; i++) {
+		const struct ancestry_merge_delta *merge_delta =
+			&build->merge_deltas[ctx->merge_delta_order[i]];
+
+		end += merge_delta->len;
+		hashwrite_be32(f, ctx->walk_of[merge_delta->pos]);
+		hashwrite_be32(f, end);
+	}
+	return 0;
+}
+
+static int write_ancestry_chunk_merge_delta_data(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	const struct ancestry_build *build = &ctx->build;
+
+	for (uint32_t i = 0; i < build->num_merge_deltas; i++) {
+		const struct ancestry_merge_delta *merge_delta =
+			&build->merge_deltas[ctx->merge_delta_order[i]];
+
+		hashwrite(f, build->merge_delta_bytes.buf + merge_delta->offset,
+			  merge_delta->len);
+	}
+	return 0;
+}
+
+static int write_ancestry_chunk_count(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	struct ancestry_bit_writer w = { .f = f };
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		ancestry_write_bits(&w, ctx->count[ctx->chain_positions[i]],
+				    ctx->pos_bits);
+		display_progress(ctx->progress, ++ctx->progress_cnt);
+	}
+	ancestry_flush_bits(&w);
+	return 0;
+}
+
+/* A full build extends no chains of a store below, so CEXT is empty. */
+static int write_ancestry_chunk_extended(struct hashfile *f UNUSED,
+					 void *data UNUSED)
+{
+	return 0;
+}
+
+static int write_ancestry_chunk_created(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+
+	for (uint32_t i = 0; i < ctx->num_chains; i++)
+		hashwrite_be32(f, ctx->run_end[i]);
+	return 0;
+}
+
+static int write_ancestry_chunk_positions(struct hashfile *f, void *data)
+{
+	struct ancestry_write_context *ctx = data;
+	struct ancestry_bit_writer w = { .f = f };
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		ancestry_write_bits(&w, ctx->chain_positions[i], ctx->pos_bits);
+		display_progress(ctx->progress, ++ctx->progress_cnt);
+	}
+	ancestry_flush_bits(&w);
+	return 0;
+}
+
+static void ancestry_write_context_release(struct ancestry_write_context *ctx)
+{
+	free(ctx->sorted);
+	free(ctx->parent_pos);
+	free(ctx->parent_start);
+	free(ctx->count);
+	free(ctx->build.checkpoints);
+	strbuf_release(&ctx->build.full_bytes);
+	strbuf_release(&ctx->build.delta_bytes);
+	free(ctx->build.merge_deltas);
+	strbuf_release(&ctx->build.merge_delta_bytes);
+	free(ctx->chain_id);
+	free(ctx->chain_pos);
+	free(ctx->walk_of);
+	free(ctx->at_walk);
+	free(ctx->jump);
+	free(ctx->walk_flags);
+	free(ctx->run_end);
+	free(ctx->chain_positions);
+	free(ctx->full_order);
+	free(ctx->delta_order);
+	free(ctx->merge_delta_order);
+}
+
+/* Lock the store. Returns -2 when the lock is held, as another write runs. */
+static int ancestry_write_lock(struct repository *r, struct lock_file *lk,
+			       char *filename)
+{
+	if (safe_create_leading_directories(r, filename)) {
+		error_errno(_("unable to create leading directories of %s"),
+			    filename);
+		return -1;
+	}
+	if (repo_hold_lock_file_for_update_mode(r, lk, filename, 0, 0444) >= 0)
+		return 0;
+	if (errno != EEXIST) {
+		error_errno(_("unable to create '%s.lock'"), filename);
+		return -1;
+	}
+	warning(_("skipping the ancestry store, as '%s.lock' exists\n"
+		  "If no other Git process is running, remove the file "
+		  "and try again."), filename);
+	return -2;
+}
+
+/*
+ * Read the commits from the commit graph, sorted by generation, then commit
+ * date, with their parents' positions. Fails on a corrupt graph or one whose
+ * generations old Git wrote out of order.
+ */
+static int ancestry_write_load(struct ancestry_write_context *ctx)
+{
+	uint32_t nr = ctx->num_commits;
+	struct gen_sort_key *keys;
+	uint32_t *start, *parents = NULL;
+	size_t num_parents = 0, alloc = 0;
+	int ret = -1;
+
+	ALLOC_ARRAY(keys, nr);
+	ALLOC_ARRAY(start, (size_t)nr + 1);
+	for (uint32_t pos = 0; pos < nr; pos++) {
+		start[pos] = num_parents;
+		keys[pos].pos = pos;
+		if (load_commit_graph_entry(ctx->g, pos, &keys[pos].date,
+					    &keys[pos].gen, &parents,
+					    &num_parents, &alloc) ||
+		    num_parents >= UINT32_MAX)
+			goto corrupt;
+	}
+	start[nr] = num_parents;
+
+	for (uint32_t pos = 0; pos < nr; pos++) {
+		for (uint32_t j = start[pos]; j < start[pos + 1]; j++) {
+			uint32_t p = parents[j];
+
+			if (p >= nr)
+				goto corrupt;
+			if (keys[p].gen >= keys[pos].gen) {
+				ctx->fallback_reason = ANCESTRY_WRITE_NON_MONOTONIC;
+				goto out;
+			}
+		}
+	}
+
+	QSORT(keys, nr, gen_sort_key_cmp);
+	ALLOC_ARRAY(ctx->sorted, nr);
+	ALLOC_ARRAY(ctx->parent_start, (size_t)nr + 1);
+	ALLOC_ARRAY(ctx->parent_pos, num_parents);
+	for (uint32_t i = 0; i < nr; i++) {
+		uint32_t pos = keys[i].pos;
+
+		ctx->sorted[i] = pos;
+		ctx->parent_start[i] = ctx->num_parent_pos;
+		for (uint32_t j = start[pos]; j < start[pos + 1]; j++)
+			ctx->parent_pos[ctx->num_parent_pos++] = parents[j];
+	}
+	ctx->parent_start[nr] = ctx->num_parent_pos;
+	ret = 0;
+	goto out;
+
+corrupt:
+	ctx->fallback_reason = ANCESTRY_WRITE_INVALID_GRAPH;
+out:
+	free(keys);
+	free(start);
+	free(parents);
+	return ret;
+}
+
+/*
+ * Lay out the positions array: one run per chain, in chain ID order, each
+ * holding the chain's commits by chain position.
+ */
+static void ancestry_write_runs(struct ancestry_write_context *ctx)
+{
+	uint32_t n = ctx->num_commits, nr = 0, end = 0;
+	uint32_t *len;
+
+	/* Chain IDs are below the commit count. */
+	CALLOC_ARRAY(len, n);
+	for (uint32_t pos = 0; pos < n; pos++)
+		if (!len[ctx->chain_id[pos]]++)
+			nr++;
+	ALLOC_ARRAY(ctx->run_end, nr);
+	for (uint32_t k = 0; k < nr; k++) {
+		if (!len[k])
+			BUG("chain IDs are not dense");
+		end += len[k];
+		ctx->run_end[k] = end;
+	}
+	ctx->num_chains = nr;
+
+	ALLOC_ARRAY(ctx->chain_positions, n);
+	memset(ctx->chain_positions, 0xff, st_mult(sizeof(uint32_t), n));
+	for (uint32_t pos = 0; pos < n; pos++) {
+		uint32_t k = ctx->chain_id[pos];
+		uint32_t start = k ? ctx->run_end[k - 1] : 0;
+		uint32_t off = ctx->chain_pos[pos] - 1;
+
+		if (off >= ctx->run_end[k] - start ||
+		    ctx->chain_positions[start + off] != UINT32_MAX)
+			BUG("chain positions not contiguous on chain %"PRIu32, k);
+		ctx->chain_positions[start + off] = pos;
+	}
+	free(len);
+}
+
+/*
+ * Positions and counts take the fewest bits that hold every global position
+ * and leave all ones free for NONE.
+ */
+static int ancestry_write_widths(struct ancestry_write_context *ctx)
+{
+	uint32_t max_chain = 0, max_pos = 1;
+
+	for (uint32_t i = 0; i < ctx->num_commits; i++) {
+		if (ctx->chain_id[i] > max_chain)
+			max_chain = ctx->chain_id[i];
+		if (ctx->chain_pos[i] > max_pos)
+			max_pos = ctx->chain_pos[i];
+	}
+	if (max_pos >> GRAPH_ANCESTRY_MAX_CHAIN_POS_BITS) {
+		ctx->fallback_reason = ANCESTRY_WRITE_CHAIN_TOO_LONG;
+		return -1;
+	}
+	/* Leave all-ones free, and make Jump padding shorter than an entry. */
+	ctx->pos_bits = log2u((uint64_t)ctx->num_commits + 1) + 1;
+	if (ctx->pos_bits < 4)
+		ctx->pos_bits = 4;
+	ctx->chain_pos_bits = log2u(max_pos) + 1;
+	ctx->chain_bits = log2u(max_chain) + 1 + ctx->chain_pos_bits +
+			  GRAPH_ANCESTRY_WALK_FLAG_BITS;
+	if (ctx->chain_bits > 57) {
+		ctx->fallback_reason = ANCESTRY_WRITE_CHAIN_TOO_LONG;
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Flag the commits of checkpoints and merge-deltas, list them in walk order,
+ * and measure their data, which must fit the indexes' 32-bit end offsets.
+ */
+static int ancestry_write_sizes(struct ancestry_write_context *ctx)
+{
+	const struct ancestry_build *build = &ctx->build;
+	uint32_t n = build->num_checkpoints, num_merge_deltas = 0;
+	uint32_t *record;
+
+	CALLOC_ARRAY(record, ctx->num_commits);
+	CALLOC_ARRAY(ctx->walk_flags, ctx->num_commits);
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t l = build->checkpoints[i].pos;
+
+		record[l] = i;
+		ctx->walk_flags[l] |= GRAPH_ANCESTRY_WALK_CHECKPOINT;
+	}
+	/* A checkpoint never has a merge-delta. */
+	for (uint32_t i = 0; i < build->num_merge_deltas; i++) {
+		uint32_t l = build->merge_deltas[i].pos;
+
+		record[l] = i;
+		ctx->walk_flags[l] |= GRAPH_ANCESTRY_WALK_MERGE_DELTA;
+	}
+
+	ALLOC_ARRAY(ctx->full_order, n);
+	ALLOC_ARRAY(ctx->delta_order, n);
+	ALLOC_ARRAY(ctx->merge_delta_order, build->num_merge_deltas);
+	for (uint32_t w = 0; w < ctx->num_commits; w++) {
+		uint32_t l = ctx->at_walk[w], idx = record[l];
+		const struct ancestry_checkpoint *checkpoint;
+
+		if (ctx->walk_flags[l] & GRAPH_ANCESTRY_WALK_MERGE_DELTA) {
+			ctx->merge_delta_size += build->merge_deltas[idx].len;
+			ctx->merge_delta_order[num_merge_deltas++] = idx;
+			continue;
+		}
+		if (!(ctx->walk_flags[l] & GRAPH_ANCESTRY_WALK_CHECKPOINT))
+			continue;
+		checkpoint = &build->checkpoints[idx];
+		if (checkpoint->pred != GRAPH_ANCESTRY_NO_CHECKPOINT) {
+			ctx->delta_size += GRAPH_ANCESTRY_DELTA_HEADER +
+					   checkpoint->len;
+			ctx->delta_order[ctx->num_delta++] = idx;
+		} else {
+			ctx->full_size += GRAPH_ANCESTRY_FULL_HEADER +
+					  checkpoint->len;
+			ctx->full_order[ctx->num_full++] = idx;
+		}
+	}
+	free(record);
+
+	if (ctx->full_size > UINT32_MAX || ctx->delta_size > UINT32_MAX ||
+	    ctx->merge_delta_size > UINT32_MAX) {
+		ctx->fallback_reason = ANCESTRY_WRITE_CHUNKS_TOO_LARGE;
+		return -1;
+	}
+	return 0;
+}
+
+/* Build the store of the loaded commits and lay out its chunks. */
+static int ancestry_write_layer(struct ancestry_write_context *ctx)
+{
+	int ret;
+
+	ctx->spacing = ancestry_checkpoint_spacing(ctx->r);
+	CALLOC_ARRAY(ctx->count, ctx->num_commits);
+	trace2_region_enter("ancestry", "vectors", ctx->r);
+	if (ctx->report_progress)
+		ctx->progress = start_delayed_progress(
+			ctx->r, _("Computing ancestry vectors"),
+			ctx->num_commits);
+	ret = ancestry_build_vectors(ctx);
+	stop_progress(&ctx->progress);
+	trace2_region_leave("ancestry", "vectors", ctx->r);
+	if (ret)
+		return ret;
+	ancestry_walk_order(ctx);
+	/* The remaining phases need only positions. */
+	FREE_AND_NULL(ctx->sorted);
+	FREE_AND_NULL(ctx->parent_pos);
+	FREE_AND_NULL(ctx->parent_start);
+	ancestry_write_runs(ctx);
+	ret = ancestry_write_widths(ctx);
+	if (!ret)
+		ret = ancestry_write_sizes(ctx);
+	return ret;
+}
+
+/*
+ * Assemble the store in memory, where a hashfile cannot fail, so that write
+ * errors return to the caller instead of dying.
+ */
+static void ancestry_write_chunks_to(struct ancestry_write_context *ctx,
+				     struct strbuf *buf)
+{
+	struct repository *r = ctx->r;
+	size_t hashsz = r->hash_algo->rawsz;
+	uint32_t num_merge_deltas = ctx->build.num_merge_deltas;
+	struct hashfd_options opts = { .sink = buf };
+	struct hashfile *f = hashfd_ext(r->hash_algo, -1, "<memory>", &opts);
+	struct chunkfile *cf = init_chunkfile(f);
+
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_LAYER,
+		  hashsz + GRAPH_ANCESTRY_LAYER_WIDTH,
+		  write_ancestry_chunk_layer);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_WALK,
+		  ancestry_bits_size(ctx->num_commits, ctx->pos_bits),
+		  write_ancestry_chunk_walk);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_CHAIN,
+		  ancestry_bits_size(ctx->num_commits, ctx->chain_bits),
+		  write_ancestry_chunk_chain);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_JUMP,
+		  ancestry_bits_size(ctx->num_jumps, 2 * ctx->pos_bits),
+		  write_ancestry_chunk_jump);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_FULL_INDEX,
+		  st_mult(GRAPH_ANCESTRY_INDEX_WIDTH, ctx->num_full),
+		  write_ancestry_chunk_full_index);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_FULL_DATA, ctx->full_size,
+		  write_ancestry_chunk_full_data);
+	if (ctx->num_delta) {
+		add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_DELTA_INDEX,
+			  st_mult(GRAPH_ANCESTRY_INDEX_WIDTH,
+				  ctx->num_delta),
+			  write_ancestry_chunk_delta_index);
+		add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_DELTA_DATA,
+			  ctx->delta_size, write_ancestry_chunk_delta_data);
+	}
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_MERGE_DELTA_INDEX,
+		  st_mult(GRAPH_ANCESTRY_INDEX_WIDTH, num_merge_deltas),
+		  write_ancestry_chunk_merge_delta_index);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_MERGE_DELTA_DATA,
+		  ctx->merge_delta_size,
+		  write_ancestry_chunk_merge_delta_data);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_COUNT,
+		  ancestry_bits_size(ctx->num_commits, ctx->pos_bits),
+		  write_ancestry_chunk_count);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_EXTENDED, 0,
+		  write_ancestry_chunk_extended);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_CREATED,
+		  st_mult(GRAPH_ANCESTRY_CREATED_WIDTH, ctx->num_chains),
+		  write_ancestry_chunk_created);
+	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_POSITIONS,
+		  ancestry_bits_size(ctx->num_commits, ctx->pos_bits),
+		  write_ancestry_chunk_positions);
+
+	hashwrite_be32(f, GRAPH_ANCESTRY_SIGNATURE);
+	hashwrite_u8(f, GRAPH_ANCESTRY_VERSION);
+	hashwrite_u8(f, oid_version(r->hash_algo));
+	hashwrite_u8(f, get_num_chunks(cf));
+	hashwrite_u8(f, 0); /* reserved */
+	/* The walk, chain, count, and position chunks tick per commit. */
+	if (ctx->report_progress)
+		ctx->progress = start_delayed_progress(
+			r, _("Writing ancestry store"),
+			st_mult(4, ctx->num_commits));
+	write_chunkfile(cf, ctx);
+	stop_progress(&ctx->progress);
+	free_chunkfile(cf);
+	finalize_hashfile(f, NULL, FSYNC_COMPONENT_NONE, CSUM_HASH_IN_STREAM);
+}
+
+/*
+ * Write the store into the lock file and commit it. The commit graph is
+ * already written, so a failure here must not die.
+ */
+static int ancestry_write_chunks(struct ancestry_write_context *ctx,
+				 struct lock_file *lk)
+{
+	struct repository *r = ctx->r;
+	struct strbuf buf = STRBUF_INIT;
+	int fd = get_lock_file_fd(lk);
+	int ret;
+
+	trace2_region_enter("ancestry", "store-write", r);
+	ancestry_write_chunks_to(ctx, &buf);
+	if (write_in_full(fd, buf.buf, buf.len) < 0 ||
+	    fsync_component(FSYNC_COMPONENT_COMMIT_GRAPH, fd) < 0)
+		ret = -1;
+	else
+		ret = commit_lock_file(lk);
+	strbuf_release(&buf);
+	trace2_region_leave("ancestry", "store-write", r);
+	return ret;
+}
+
+static const struct {
+	const char *name, *message;
+} ancestry_write_reasons[] = {
+	[ANCESTRY_WRITE_OK] = { NULL, N_("unknown error") },
+	[ANCESTRY_WRITE_INVALID_GRAPH] = { "invalid-graph",
+		N_("the commit-graph is corrupt") },
+	[ANCESTRY_WRITE_NON_MONOTONIC] = { "non-monotonic",
+		N_("the commit-graph has generation numbers out of order") },
+	[ANCESTRY_WRITE_NO_CORRECTED_DATES] = { "no-corrected-dates",
+		N_("the commit-graph lacks corrected commit dates, set "
+		   "commitGraph.generationVersion to 2 and rewrite it") },
+	[ANCESTRY_WRITE_CHAIN_TOO_LONG] = { "chain-too-long",
+		N_("the history exceeds the format's chain limits") },
+	[ANCESTRY_WRITE_CHUNKS_TOO_LARGE] = { "chunks-too-large",
+		N_("a chunk would exceed 4 GiB") },
+	[ANCESTRY_WRITE_TOO_WIDE] = { "too-wide",
+		N_("the history is too wide") },
+	[ANCESTRY_WRITE_LOCK_HELD] = { "lock-held",
+		N_("another process holds its lock") },
+	[ANCESTRY_WRITE_UNWRITABLE] = { "unwritable",
+		N_("its file could not be written") },
+};
+
+/*
+ * Write the ancestry store of g, covering all of its commits. Returns -1 on
+ * failure, which never fails the commit graph write.
+ */
+static int write_ancestry_store(struct odb_source *source,
+				enum commit_graph_write_flags flags,
+				enum ancestry_write_reason *reason)
+{
+	struct repository *r = source->odb->repo;
+	struct ancestry_write_context ctx = {
+		.r = r,
+		.report_progress = !!(flags & COMMIT_GRAPH_WRITE_PROGRESS),
+		.build = ANCESTRY_BUILD_INIT,
+	};
+	struct commit_graph *g, *own = NULL;
+	struct lock_file lk = LOCK_INIT;
+	char *filename = NULL;
+	int ret;
+
+	/*
+	 * Under --object-dir, build for that directory's own graph rather than
+	 * the one the repository reads.
+	 */
+	corrected_commit_dates_enabled(r);
+	g = r->objects->commit_graph;
+	if (g && g->odb_source != source) {
+		own = read_commit_graph_one(source);
+		if (own)
+			g = own;
+	}
+
+	/*
+	 * Without a graph there is nothing to build (-2), and neither is there
+	 * for one that belongs to another object directory, such as a fork's
+	 * alternate, which writes its own stores. A graph without corrected
+	 * dates is a failed build (-1).
+	 */
+	if (!g || !g->num_commits || g->odb_source != source) {
+		ret = -2;
+		goto cleanup;
+	}
+	if (!g->read_generation_data) {
+		ctx.fallback_reason = ANCESTRY_WRITE_NO_CORRECTED_DATES;
+		ret = -1;
+		goto cleanup;
+	}
+	ctx.g = g;
+	ctx.num_commits = g->num_commits + g->num_commits_in_base;
+
+	/* Lock before building, so that concurrent writers build once. */
+	filename = get_split_graph_filename_ext(source, oid_to_hex(&g->oid),
+						"ancestry");
+	ret = ancestry_write_lock(r, &lk, filename);
+	if (ret) {
+		ctx.fallback_reason = ret == -2 ? ANCESTRY_WRITE_LOCK_HELD
+					      : ANCESTRY_WRITE_UNWRITABLE;
+		goto cleanup;
+	}
+
+	trace2_region_enter("ancestry", "load-sort", r);
+	ret = ancestry_write_load(&ctx);
+	trace2_region_leave("ancestry", "load-sort", r);
+	if (!ret)
+		ret = ancestry_write_layer(&ctx);
+	if (!ret) {
+		ret = ancestry_write_chunks(&ctx, &lk);
+		if (ret)
+			ctx.fallback_reason = ANCESTRY_WRITE_UNWRITABLE;
+		else
+			trace2_data_intmax("ancestry", r, "full-build", 1);
+	}
+cleanup:
+	if (ctx.fallback_reason) {
+		trace2_data_string("ancestry", r, "write-fallback",
+				   ancestry_write_reasons[ctx.fallback_reason].name);
+		*reason = ctx.fallback_reason;
+	}
+	rollback_lock_file(&lk);
+	free(filename);
+	ancestry_write_context_release(&ctx);
+	free_commit_graph(own);
+	return ret;
+}
+
+/*
+ * Write the store after a commit graph write, for --ancestry. A build that
+ * fails does not fail the graph write.
+ */
+void write_commit_graph_ancestry(struct odb_source *source,
+				 enum commit_graph_write_flags flags)
+{
+	struct repository *r = source->odb->repo;
+	enum ancestry_write_reason reason = ANCESTRY_WRITE_OK;
+	int ret;
+
+	if (!(flags & COMMIT_GRAPH_WRITE_ANCESTRY))
+		return;
+	/* A write that adds nothing leaves the graph open; reload it. */
+	close_commit_graph(r->objects);
+	r->objects->commit_graph_attempted = 0;
+
+	/* Sub-phase regions nest inside this one. */
+	trace2_region_enter("ancestry", "write", r);
+	ret = write_ancestry_store(source, flags, &reason);
+	trace2_region_leave("ancestry", "write", r);
+
+	/* A skipped build (-2) has already said why. */
+	if (!ret || ret == -2)
+		return;
+	warning(_("commit-graph written, but the ancestry store "
+		  "could not be written: %s"),
+		_(ancestry_write_reasons[reason].message));
+}

@@ -13,6 +13,7 @@
 #include "refs.h"
 #include "hash-lookup.h"
 #include "commit-graph.h"
+#include "commit-graph-ancestry.h"
 #include "odb.h"
 #include "oid-array.h"
 #include "path.h"
@@ -2745,7 +2746,7 @@ int write_commit_graph(struct odb_source *source,
 	}
 
 	if (!ctx.commits.nr && !replace)
-		goto cleanup;
+		goto write_ancestry;
 
 	if (ctx.split) {
 		split_graph_merge_strategy(&ctx, g);
@@ -2774,6 +2775,10 @@ int write_commit_graph(struct odb_source *source,
 		mark_commit_graphs(&ctx);
 
 	expire_commit_graphs(&ctx);
+
+write_ancestry:
+	if (!res)
+		write_commit_graph_ancestry(ctx.odb_source, flags);
 
 cleanup:
 	free(ctx.graph_name);
