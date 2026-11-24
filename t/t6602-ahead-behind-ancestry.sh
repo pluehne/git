@@ -152,15 +152,17 @@ test_expect_success 'served refs before a declining ref are not double-counted' 
 		test_commit b0 &&
 		dag_linear aaa 5 &&
 		git commit-graph write --reachable --ancestry --no-progress &&
-		# An un-graphed tip whose ref sorts AFTER refs/aaa/*, so the store
-		# answers the graphed pairs before it declines the last one. The
-		# walk then answers every pair, and must not add to the counts
-		# that the store filled in.
+		# An un-graphed tip whose ref sorts AFTER refs/aaa/*, so the fast
+		# path serves the graphed prefix and only then falls back on it. The
+		# generation-number fallback accumulates into counts[], so without
+		# resetting the partially written prefix it would double-count.
 		git checkout -q -b tmp refs/aaa/tip &&
 		test_commit fresh1 &&
 		test_commit fresh2 &&
 		git update-ref refs/aaa/zzz HEAD &&
-		ancestry_two_modes --walk for-each-ref \
+		# A mixed batch serves the graphed pairs from the ancestry store
+		# and walks only the un-graphed pair.
+		ancestry_two_modes for-each-ref \
 			--format="%(refname) %(ahead-behind:refs/aaa/root)" refs/aaa &&
 		test "$(ancestry_stat two-modes.tr declined)" = 1
 	)

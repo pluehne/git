@@ -1821,45 +1821,6 @@ out:
 	return ret;
 }
 
-int commit_graph_ancestry_ahead_behind(struct repository *r,
-				       struct commit **commits,
-				       struct ahead_behind_count *counts,
-				       size_t counts_nr)
-{
-	struct commit_graph_ancestry *store;
-	struct commit **tips;
-	size_t i, live = 0;
-
-	/* One live layer covers every pair's uncovered commits. */
-	ALLOC_ARRAY(tips, st_mult(2, counts_nr));
-	for (i = 0; i < counts_nr; i++) {
-		tips[2 * i] = commits[counts[i].base_index];
-		tips[2 * i + 1] = commits[counts[i].tip_index];
-	}
-	store = ancestry_cover(r, tips, 2 * counts_nr);
-	free(tips);
-	if (!store)
-		return -1;
-
-	for (i = 0; i < counts_nr; i++) {
-		uint32_t ahead, behind;
-		int ret = ancestry_ahead_behind(r, store,
-						commits[counts[i].base_index],
-						commits[counts[i].tip_index],
-						&ahead, &behind);
-
-		/* The walk then answers every pair. */
-		if (ret < 0)
-			return -1;
-		counts[i].ahead = ahead;
-		counts[i].behind = behind;
-		live += ret;
-	}
-	for (i = 0; i < counts_nr; i++)
-		ancestry_served(&ancestry_stats.ahead_behind, i < live);
-	return 0;
-}
-
 int commit_graph_ancestry_count_symmetric(struct repository *r,
 					  struct commit *left,
 					  struct commit *right,
@@ -1878,6 +1839,49 @@ int commit_graph_ancestry_count_symmetric(struct repository *r,
 		return -1;
 	ancestry_served(&ancestry_stats.count, live);
 	return 0;
+}
+
+/*
+ * Serve ahead_behind() pairs from the store, filling counts[] and served[]
+ * for those it answers. Returns how many it answered.
+ */
+size_t commit_graph_ancestry_ahead_behind_batch(
+	struct repository *r, struct commit **commits,
+	struct ahead_behind_count *counts, size_t counts_nr,
+	unsigned char *served)
+{
+	struct commit_graph_ancestry *store;
+	struct commit **tips;
+	size_t nserved = 0;
+
+	/* One live layer covers every pair's uncovered commits. */
+	ALLOC_ARRAY(tips, st_mult(2, counts_nr));
+	for (size_t i = 0; i < counts_nr; i++) {
+		tips[2 * i] = commits[counts[i].base_index];
+		tips[2 * i + 1] = commits[counts[i].tip_index];
+	}
+	/* Without a live layer, serve the covered pairs. */
+	store = ancestry_cover(r, tips, 2 * counts_nr);
+	free(tips);
+	if (!store)
+		return 0;
+
+	for (size_t i = 0; i < counts_nr; i++) {
+		struct commit *base = commits[counts[i].base_index];
+		struct commit *tip = commits[counts[i].tip_index];
+		uint32_t ahead, behind;
+		int live = ancestry_ahead_behind(r, store, base, tip, &ahead,
+						 &behind);
+
+		if (live < 0)
+			continue;
+		counts[i].ahead = ahead;
+		counts[i].behind = behind;
+		served[i] = 1;
+		nserved++;
+		ancestry_served(&ancestry_stats.ahead_behind, live);
+	}
+	return nserved;
 }
 
 /* Newest first by committer date, ties to the lower object ID. */

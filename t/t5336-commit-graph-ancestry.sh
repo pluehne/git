@@ -970,8 +970,8 @@ test_expect_success 'a history over the payload budget is declined' '
 		git checkout main &&
 		git merge -m merge2 twside2 twside2b &&
 		test_env GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=1 \
-			ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all main twside2 &&
+			ancestry_two_modes --kind=ahead_behind for-each-ref \
+			--format="%(ahead-behind:tw1)" refs/heads/ &&
 		test_grep "\"key\":\"live-fallback\",\"value\":\"too-wide\"" two-modes.tr &&
 		# A process that needs two live layers tries to build one once.
 		test_env GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=1 \
@@ -1188,11 +1188,10 @@ test_expect_success PERL_TEST_HELPERS 'a corrupt checkpoint entry count falls ba
 		# the entry count opens the first FULL checkpoint record
 		corrupt_chunk_file "$(ancestry_file)" FCKD 0 7ffffff0 &&
 		# reconstruction hits the corrupt record, rejects it, and the
-		# query falls back -- answers stay exact, nothing dies
-		ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all refs/pa/tip refs/pa/root &&
-		test_trace2_data ancestry merge-base reconstruct <two-modes.tr &&
-		mb_check 1 refs/pa/c1 refs/pa/c2
+		# pair falls back -- answers stay exact, nothing dies
+		ancestry_two_modes for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/pa/root)" refs/pa &&
+		test_trace2_data ancestry ahead-behind reconstruct <two-modes.tr
 	)
 '
 
@@ -1340,10 +1339,11 @@ test_expect_success PERL_TEST_HELPERS 'a delta checkpoint that deltas against it
 		# every delta hop leads back to the same record
 		w=$(ancestry_be $(ancestry_chunk_offset DCKI) 4) &&
 		ancestry_corrupt DCKD 4 $(printf "%08x" $w) &&
-		# queries that need the record decline, the others are served
-		mb_each --served refs/dl/s1 "refs/dl/m*" &&
-		test_grep "\"key\":\"merge-base\",\"value\":\"reconstruct\"" \
-			mb-each.tr &&
+		# pairs that need the record decline, the others are served
+		ancestry_two_modes --kind=ahead_behind for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/dl/s1)" "refs/dl/m*" &&
+		test_grep "\"key\":\"ahead-behind\",\"value\":\"reconstruct\"" \
+			two-modes.tr &&
 		ancestry_verify_fails "delta checkpoint chain broken"
 	)
 '
@@ -1368,9 +1368,11 @@ do
 			n=$(ancestry_be $(ancestry_chunk_offset DCKD) 4) &&
 			test $n -gt 0 &&
 			ancestry_corrupt DCKD 0 $(printf "%08x" $((n + delta))) &&
-			mb_each --served refs/dc/m0 "refs/dc/*" &&
-			test_grep "\"key\":\"merge-base\",\"value\":\"reconstruct\"" \
-				mb-each.tr &&
+			ancestry_two_modes --kind=ahead_behind for-each-ref \
+				--format="%(refname) %(ahead-behind:refs/dc/m0)" \
+				"refs/dc/*" &&
+			test_grep "\"key\":\"ahead-behind\",\"value\":\"reconstruct\"" \
+				two-modes.tr &&
 			ancestry_verify_fails "delta checkpoint vector malformed"
 		)
 	'
@@ -1619,9 +1621,9 @@ test_expect_success PERL_TEST_HELPERS 'a cyclic delta checkpoint falls back' '
 		# Make the first DELTA checkpoint its own predecessor.
 		ancestry_corrupt DCKD 4 \
 			"$(printf "%08x" "$(ancestry_be "$(ancestry_chunk_offset DCKI)" 4)")" &&
-		mb_each --served refs/dc/root refs/dc &&
-		test_grep "\"key\":\"merge-base\",\"value\":\"reconstruct\"" \
-			mb-each.tr &&
+		ancestry_two_modes for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/dc/root)" refs/dc &&
+		test_trace2_data ancestry ahead-behind reconstruct <two-modes.tr &&
 		ancestry_two_modes --walk --kind=merge_base \
 			merge-base --all refs/dc/tip refs/dc/root &&
 		ancestry_verify_fails "delta checkpoint chain broken"
@@ -2835,16 +2837,16 @@ test_expect_success 'a missing tip layer ancestry store leaves the base serving'
 		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
 		# Delete only the ancestry file of the tip layer: the base still
 		# covers [0, B) and readers must keep serving it, declining
-		# only queries above the boundary.
+		# only positions above the boundary, pair by pair.
 		tip=$(tail -n 1 $graphdir/commit-graph-chain) &&
 		rm -f "$graphdir/graph-$tip.ancestry" &&
 		mb_check 1 p2 p1 &&
 		mb_check 0 p3 p1 &&
 		rc_check 1 p2 &&
 		rc_check 0 p3 &&
-		# an ahead-behind batch with a pair above the boundary walks
-		# as a whole, and stays exact
-		ancestry_two_modes --walk for-each-ref \
+		# a mixed ahead-behind batch stays exact: served pairs from the
+		# partial chain, the tip pair from the sub-walk
+		ancestry_two_modes for-each-ref \
 			--format="%(objectname) %(ahead-behind:p1)"
 	)
 '

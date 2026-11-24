@@ -1263,9 +1263,9 @@ static void free_bit_array(struct commit *c)
 	*bitmap = NULL;
 }
 
-void ahead_behind(struct repository *r,
-		  struct commit **commits, size_t commits_nr,
-		  struct ahead_behind_count *counts, size_t counts_nr)
+static void ahead_behind_walk(struct repository *r,
+			      struct commit **commits, size_t commits_nr,
+			      struct ahead_behind_count *counts, size_t counts_nr)
 {
 	struct nonstale_queue queue = {
 		{ .compare = compare_commits_by_gen_then_commit_date }
@@ -1274,10 +1274,6 @@ void ahead_behind(struct repository *r,
 	size_t width = DIV_ROUND_UP(commits_nr, BITS_IN_EWORD);
 
 	if (!commits_nr || !counts_nr)
-		return;
-
-	if (commit_graph_ancestry_enabled(r) &&
-	    !commit_graph_ancestry_ahead_behind(r, commits, counts, counts_nr))
 		return;
 
 	for (size_t i = 0; i < counts_nr; i++) {
@@ -1344,6 +1340,74 @@ void ahead_behind(struct repository *r,
 		free_bit_array(entry);
 	clear_bit_arrays(&bit_arrays);
 	clear_nonstale_queue(&queue);
+}
+
+void ahead_behind(struct repository *r,
+		  struct commit **commits, size_t commits_nr,
+		  struct ahead_behind_count *counts, size_t counts_nr)
+{
+	unsigned char *served;
+	size_t nserved;
+	struct commit **sub_commits;
+	struct ahead_behind_count *sub_counts;
+	size_t *cmap;
+	size_t sub_commits_nr = 0, sub_counts_nr = 0;
+
+	if (!commits_nr || !counts_nr)
+		return;
+	if (!commit_graph_ancestry_enabled(r)) {
+		ahead_behind_walk(r, commits, commits_nr, counts, counts_nr);
+		return;
+	}
+
+	CALLOC_ARRAY(served, counts_nr);
+	nserved = commit_graph_ancestry_ahead_behind_batch(r, commits, counts,
+							  counts_nr, served);
+	if (nserved == counts_nr) {
+		free(served);
+		return;
+	}
+
+	/* Walk only the pairs the store did not serve, as a smaller batch. */
+	CALLOC_ARRAY(cmap, commits_nr);	/* commits index -> sub index + 1 */
+	ALLOC_ARRAY(sub_commits, commits_nr);
+	ALLOC_ARRAY(sub_counts, counts_nr - nserved);
+
+	for (size_t i = 0; i < counts_nr; i++) {
+		size_t tip = counts[i].tip_index, base = counts[i].base_index;
+		struct ahead_behind_count *sc;
+
+		if (served[i])
+			continue;
+		sc = &sub_counts[sub_counts_nr++];
+		if (!cmap[tip]) {
+			sub_commits[sub_commits_nr++] = commits[tip];
+			cmap[tip] = sub_commits_nr;
+		}
+		sc->tip_index = cmap[tip] - 1;
+		if (!cmap[base]) {
+			sub_commits[sub_commits_nr++] = commits[base];
+			cmap[base] = sub_commits_nr;
+		}
+		sc->base_index = cmap[base] - 1;
+	}
+
+	ahead_behind_walk(r, sub_commits, sub_commits_nr,
+			  sub_counts, sub_counts_nr);
+
+	sub_counts_nr = 0;
+	for (size_t i = 0; i < counts_nr; i++) {
+		if (served[i])
+			continue;
+		counts[i].ahead = sub_counts[sub_counts_nr].ahead;
+		counts[i].behind = sub_counts[sub_counts_nr].behind;
+		sub_counts_nr++;
+	}
+
+	free(sub_commits);
+	free(sub_counts);
+	free(cmap);
+	free(served);
 }
 
 struct commit_and_index {
