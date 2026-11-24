@@ -3,15 +3,16 @@
 
 #include "commit-graph.h"
 
+struct ahead_behind_count;
 struct commit;
 struct commit_graph_ancestry;
 struct commit_list;
 struct repository;
 
 /*
- * The commit-graph ancestry store answers merge-base queries without walking
- * history. It is written along with the commit graph, and keyed to its
- * layers' checksums. See
+ * The commit-graph ancestry store answers ahead-behind and merge-base queries
+ * without walking history. It is written along with the commit graph, and
+ * keyed to its layers' checksums. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
  */
 
@@ -44,6 +45,16 @@ void write_commit_graph_ancestry(struct odb_source *source,
 				 enum commit_graph_write_flags flags, int keep);
 
 void free_commit_graph_ancestry(struct commit_graph_ancestry *store);
+
+/*
+ * Ahead-behind for a batch of pairs, as ahead_behind() computes it: fills
+ * counts[] and returns 0, or returns -1 when the store cannot answer every
+ * pair.
+ */
+int commit_graph_ancestry_ahead_behind(struct repository *r,
+				       struct commit **commits,
+				       struct ahead_behind_count *counts,
+				       size_t counts_nr);
 
 /*
  * The merge bases of a and b, newest first by committer date and ties in

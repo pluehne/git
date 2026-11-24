@@ -10,6 +10,7 @@
 #include "commit-graph.h"
 #include "commit-graph-ancestry.h"
 #include "commit-graph-ancestry-internal.h"
+#include "commit-reach.h"
 #include "odb.h"
 #include "odb/source.h"
 #include "progress.h"
@@ -854,7 +855,7 @@ fail:
  */
 static struct ancestry_statistics {
 	intmax_t served, served_live, declined;
-	intmax_t merge_base;
+	intmax_t ahead_behind, merge_base;
 	intmax_t reconstruct_steps, reconstruct_pairs;
 } ancestry_stats;
 static int ancestry_stats_registered;
@@ -868,6 +869,7 @@ static void trace2_ancestry_statistics_atexit(void)
 	jw_object_intmax(&jw, "served_live",
 			 ancestry_stats.served_live);
 	jw_object_intmax(&jw, "declined", ancestry_stats.declined);
+	jw_object_intmax(&jw, "ahead_behind", ancestry_stats.ahead_behind);
 	jw_object_intmax(&jw, "merge_base", ancestry_stats.merge_base);
 	jw_object_intmax(&jw, "reconstruct_steps",
 			 ancestry_stats.reconstruct_steps);
@@ -1514,6 +1516,105 @@ static void verify_ancestry_checkpoints(struct ancestry_verify *v,
 		prev_w = w;
 		start = stop;
 	}
+}
+
+/*
+ * Ahead and behind are the two ancestor counts minus the shared ones: on each
+ * chain both ancestries are prefixes, so they share the shorter one. Returns
+ * whether a live layer covers base or tip, or -1 when the store cannot
+ * answer.
+ */
+static int ancestry_ahead_behind(struct repository *r,
+				 struct commit_graph_ancestry *store,
+				 struct commit *base, struct commit *tip,
+				 uint32_t *ahead, uint32_t *behind)
+{
+	struct ancestry_vec *vbase = NULL, *vtip = NULL;
+	const char *reason = NULL;
+	uint32_t pbase, ptip;
+	uint64_t shared = 0, cbase, ctip;
+	size_t i, j;
+	int ret = -1;
+
+	if (!ancestry_covers(store, base, &pbase) ||
+	    !ancestry_covers(store, tip, &ptip)) {
+		reason = "uncovered";
+		goto out;
+	}
+	vbase = ancestry_reconstruct(store, pbase);
+	vtip = vbase ? ancestry_reconstruct(store, ptip) : NULL;
+	if (!vtip) {
+		reason = "reconstruct";
+		goto out;
+	}
+	for (i = j = 0; i < vbase->nr && j < vtip->nr; ) {
+		if (vbase->key[i] < vtip->key[j]) {
+			i++;
+		} else if (vbase->key[i] > vtip->key[j]) {
+			j++;
+		} else {
+			shared += vbase->val[i] < vtip->val[j] ?
+				  vbase->val[i] : vtip->val[j];
+			i++;
+			j++;
+		}
+	}
+	cbase = ancestry_count_at(store, pbase);
+	ctip = ancestry_count_at(store, ptip);
+	if (!cbase || !ctip || shared > cbase || shared > ctip) {
+		reason = "reconstruct";
+		goto out;
+	}
+	*ahead = (uint32_t)(ctip - shared);
+	*behind = (uint32_t)(cbase - shared);
+	ret = pbase >= ancestry_stored_total(store) ||
+	      ptip >= ancestry_stored_total(store);
+
+out:
+	if (reason)
+		ancestry_declined(r, "ahead-behind", reason);
+	ancestry_vec_unref(vbase);
+	ancestry_vec_unref(vtip);
+	return ret;
+}
+
+int commit_graph_ancestry_ahead_behind(struct repository *r,
+				       struct commit **commits,
+				       struct ahead_behind_count *counts,
+				       size_t counts_nr)
+{
+	struct commit_graph_ancestry *store;
+	struct commit **tips;
+	size_t i, live = 0;
+
+	/* One live layer covers every pair's uncovered commits. */
+	ALLOC_ARRAY(tips, st_mult(2, counts_nr));
+	for (i = 0; i < counts_nr; i++) {
+		tips[2 * i] = commits[counts[i].base_index];
+		tips[2 * i + 1] = commits[counts[i].tip_index];
+	}
+	store = ancestry_cover(r, tips, 2 * counts_nr);
+	free(tips);
+	if (!store)
+		return -1;
+
+	for (i = 0; i < counts_nr; i++) {
+		uint32_t ahead, behind;
+		int ret = ancestry_ahead_behind(r, store,
+						commits[counts[i].base_index],
+						commits[counts[i].tip_index],
+						&ahead, &behind);
+
+		/* The walk then answers every pair. */
+		if (ret < 0)
+			return -1;
+		counts[i].ahead = ahead;
+		counts[i].behind = behind;
+		live += ret;
+	}
+	for (i = 0; i < counts_nr; i++)
+		ancestry_served(&ancestry_stats.ahead_behind, i < live);
+	return 0;
 }
 
 /* Newest first by committer date, ties to the lower object ID. */

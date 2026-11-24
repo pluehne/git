@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='merge bases with and without the commit-graph ancestry store'
+test_description='ancestry queries with and without the commit-graph ancestry store'
 . ./perf-lib.sh
 
 test_perf_large_repo
@@ -12,6 +12,8 @@ test_expect_success 'setup' '
 	far=${far:-$(tail -n 1 first-parent)} &&
 	git update-ref refs/ancestry-perf/near "${near:-HEAD}" &&
 	git update-ref refs/ancestry-perf/far "$far" &&
+	git for-each-ref --format="%(refname)" --sort=-committerdate \
+		"refs/heads/*" "refs/tags/*" | head -n 100 >refs &&
 	git commit-graph write --reachable --no-ancestry --no-progress &&
 	cp -R .git/objects/info graph-only &&
 	git commit-graph write --reachable --ancestry --no-progress
@@ -41,6 +43,11 @@ do
 	test_perf "merge-base, far ($mode)" '
 		git -c commitGraph.readAncestry=$reads merge-base \
 			refs/ancestry-perf/far HEAD
+	'
+
+	test_perf "for-each-ref ahead-behind ($mode)" '
+		git -c commitGraph.readAncestry=$reads for-each-ref \
+			--format="%(ahead-behind:HEAD)" --stdin <refs
 	'
 done
 

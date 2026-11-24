@@ -1,5 +1,5 @@
 # Helper functions for testing the commit-graph ancestry store and the
-# merge-base fast path that reads it.
+# fast paths that read it.
 #
 # Source after test-lib.sh. All fixtures built here are synthetic and
 # self-contained: they never reference any external repository or object id.
@@ -407,8 +407,8 @@ ancestry_live_fired () {
 #
 # Run git with and without commitGraph.readAncestry and require the same
 # output and exit code. Also require that the store answered a query, of
-# <kind> if given (merge_base), or with --walk that it answered none. The
-# output is left in two-modes.actual.
+# <kind> if given (ahead_behind, merge_base), or with --walk that it answered
+# none. The output is left in two-modes.actual.
 ancestry_two_modes () {
 	_op=-gt &&
 	_kind=served &&
@@ -674,4 +674,15 @@ random_dag () {
 	dag_commit refs/rd/t1 refs/rd/x refs/rd/y refs/rd/z &&
 	dag_commit refs/rd/t2 refs/rd/x refs/rd/y refs/rd/z &&
 	git update-ref HEAD refs/rd/t2
+}
+
+# --- ahead-behind equivalence (ancestry store) ----------------------------------
+#
+# assert_ab_equiv <base> <ref-pattern...>  -> for-each-ref %(ahead-behind:<base>)
+# over the matching refs, with and without the store
+assert_ab_equiv () {
+	_base=$1 &&
+	shift &&
+	ancestry_two_modes --kind=ahead_behind for-each-ref \
+		--format="%(refname) %(ahead-behind:$_base)" "$@"
 }

@@ -729,7 +729,7 @@ test_expect_success 'for-each-ref ahead-behind:linear' '
 	refs/heads/commit-1-5 0 4
 	refs/heads/commit-1-8 0 1
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--format="%(refname) %(ahead-behind:commit-1-9)" --stdin
 '
 
@@ -746,7 +746,7 @@ test_expect_success 'for-each-ref ahead-behind:all' '
 	refs/heads/commit-4-2 0 17
 	refs/heads/commit-4-4 0 9
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--format="%(refname) %(ahead-behind:commit-5-5)" --stdin
 '
 
@@ -763,7 +763,7 @@ test_expect_success 'for-each-ref ahead-behind:some' '
 	refs/heads/commit-5-3 0 39
 	refs/heads/commit-9-9 27 0
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--format="%(refname) %(ahead-behind:commit-9-6)" --stdin
 '
 
@@ -782,7 +782,7 @@ test_expect_success 'for-each-ref ahead-behind:some, multibase' '
 	refs/heads/commit-7-8 14 12 8 6
 	refs/heads/commit-9-9 27 0 27 0
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--format="%(refname) %(ahead-behind:commit-9-6) %(ahead-behind:commit-6-9)" \
 		--stdin
 '
@@ -798,7 +798,7 @@ test_expect_success 'for-each-ref ahead-behind:none' '
 	refs/heads/commit-7-5 7 4
 	refs/heads/commit-9-9 49 0
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--format="%(refname) %(ahead-behind:commit-8-4)" --stdin
 '
 

@@ -74,8 +74,8 @@ that this option was intended. Use `--no-changed-paths` to stop storing this
 data. `--changed-paths` is implied by config `commitGraph.changedPaths=true`.
 +
 With the `--ancestry` option, also write the ancestry store of the
-written layers, which answers merge-base queries without walking history
-once `commitGraph.readAncestry` is enabled; see
+written layers, which answers ahead/behind and merge-base queries without
+walking history once `commitGraph.readAncestry` is enabled; see
 linkgit:gitformat-commit-graph-ancestry[5]. The store requires corrected
 commit dates (`commitGraph.generationVersion=2`, the default) and favors
 the commits that `HEAD`, branches, and tags reach. Existing stores are

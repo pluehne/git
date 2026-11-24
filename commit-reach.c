@@ -1232,6 +1232,10 @@ void ahead_behind(struct repository *r,
 	if (!commits_nr || !counts_nr)
 		return;
 
+	if (commit_graph_ancestry_enabled(r) &&
+	    !commit_graph_ancestry_ahead_behind(r, commits, counts, counts_nr))
+		return;
+
 	for (size_t i = 0; i < counts_nr; i++) {
 		counts[i].ahead = 0;
 		counts[i].behind = 0;
