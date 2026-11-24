@@ -5,6 +5,7 @@
 #include "gettext.h"
 #include "hash.h"
 #include "hex.h"
+#include "khash.h"
 #include "lockfile.h"
 #include "commit.h"
 #include "object.h"
@@ -360,6 +361,7 @@ struct ancestry_chains {
 	uint8_t *tier;		/* 1 HEAD, 2 branches and tags, 3 the rest */
 	uint8_t *chain_tier;	/* per chain: the tier of its tip */
 	uint32_t head;		/* HEAD's position, or UINT32_MAX */
+	uint32_t max_ends;	/* chain ends a commit keeps */
 	uint32_t *buf;		/* the chain ends of the current commit */
 	uint32_t *found;	/* chain ends found in a vector */
 	size_t found_alloc;
@@ -420,6 +422,7 @@ struct ancestry_write_context {
 	struct repository *r;
 	struct commit_graph *g;
 	enum ancestry_write_reason fallback_reason; /* why the write failed */
+	const char *live_reason;	/* why a live layer was not built */
 	const struct commit_graph_ancestry *base_store; /* NULL for a base */
 	struct object_id base_layer_oid;
 	uint32_t total, base_num_commits, num_commits, base_chains;
@@ -452,6 +455,7 @@ struct ancestry_write_context {
 	uint64_t progress_cnt;
 	uint64_t vector_ends_scanned;	/* see ancestry_offer_vector_ends() */
 	unsigned report_progress:1;
+	unsigned live:1;	/* in memory; see ancestry_build_live() */
 };
 
 static int ancestry_checkpoint_spacing(struct repository *r)
@@ -674,6 +678,8 @@ static uint32_t ancestry_walk_parent(struct ancestry_write_context *ctx,
  * ends behind them; an end is open while its chain's tip has not moved.
  */
 #define GRAPH_ANCESTRY_CHAIN_ENDS 1024
+/* A live layer is discarded after its queries; its chains need only be few. */
+#define GRAPH_ANCESTRY_LIVE_CHAIN_ENDS 32
 
 static struct ancestry_chain_ends *ancestry_chain_ends_new(const uint32_t *e,
 							   uint32_t nr)
@@ -729,6 +735,8 @@ static void ancestry_chains_tier(struct ancestry_write_context *ctx)
 	ALLOC_ARRAY(c->tier, ctx->total);
 	memset(c->tier, 3, ctx->total);
 	c->head = UINT32_MAX;
+	if (ctx->live)
+		return;
 	refs_head_ref(refs, ancestry_seed_tier, &seed);
 	if (!ctx->base_store) {
 		seed.tier = 2;
@@ -793,7 +801,9 @@ static int ancestry_chains_init(struct ancestry_write_context *ctx)
 
 	ALLOC_ARRAY(ctx->chain_id, ctx->total);
 	ALLOC_ARRAY(ctx->chain_pos, ctx->total);
-	ALLOC_ARRAY(c->buf, 2 * GRAPH_ANCESTRY_CHAIN_ENDS);
+	c->max_ends = ctx->live ? GRAPH_ANCESTRY_LIVE_CHAIN_ENDS
+				: GRAPH_ANCESTRY_CHAIN_ENDS;
+	ALLOC_ARRAY(c->buf, 2 * c->max_ends);
 	ancestry_chains_tier(ctx);
 	ancestry_chains_reserve(ctx);
 	if (!ctx->base_store)
@@ -808,7 +818,11 @@ static int ancestry_chains_init(struct ancestry_write_context *ctx)
 	ALLOC_ARRAY(c->tip, c->alloc);
 	CALLOC_ARRAY(c->seen, c->alloc);
 	memset(c->tip, 0xff, st_mult(sizeof(*c->tip), c->alloc));
-	if (ancestry_chain_tips(ctx->base_store, c->nr, c->tip_pos))
+	/*
+	 * A live layer starts new chains rather than extending stored ones,
+	 * which needs no stored chain tips: position 0 is no chain's tip.
+	 */
+	if (!ctx->live && ancestry_chain_tips(ctx->base_store, c->nr, c->tip_pos))
 		return -1;
 	for (uint32_t j = 0; j < nparents; j++) {
 		uint32_t p = ctx->parent_pos[j], k;
@@ -900,7 +914,7 @@ static void ancestry_chain_offer(struct ancestry_chains *c, uint32_t i,
 				 uint32_t pos, uint32_t k, uint32_t at,
 				 uint32_t *chosen, uint32_t *n)
 {
-	if (*n == GRAPH_ANCESTRY_CHAIN_ENDS || c->tip_pos[k] != at ||
+	if (*n == c->max_ends || c->tip_pos[k] != at ||
 	    c->seen[k] == i + 1)
 		return;
 	c->seen[k] = i + 1;
@@ -1053,8 +1067,11 @@ static uint32_t ancestry_choose_chain(struct ancestry_write_context *ctx,
 					     l->e[2 * t + 1], &chosen, &n);
 	}
 
-	/* Base commits keep no chain ends; find them in the vector instead. */
-	for (uint32_t j = 0; j < nparents; j++) {
+	/*
+	 * Base commits keep no chain ends; find them in the vector instead,
+	 * except in a live layer, whose chains only need to be correct.
+	 */
+	for (uint32_t j = 0; !ctx->live && j < nparents; j++) {
 		if (parent[j] < ctx->base_num_commits) {
 			ancestry_offer_vector_ends(ctx, i, pos, v, &chosen, &n);
 			break;
@@ -1960,7 +1977,7 @@ static int ancestry_write_layer(struct ancestry_write_context *ctx)
 
 /*
  * Assemble the store in memory, where a hashfile cannot fail, so that write
- * errors return to the caller instead of dying.
+ * errors return to the caller instead of dying. A live layer needs no hash.
  */
 static void ancestry_write_chunks_to(struct ancestry_write_context *ctx,
 				     struct strbuf *buf)
@@ -1970,7 +1987,10 @@ static void ancestry_write_chunks_to(struct ancestry_write_context *ctx,
 	uint32_t num_merge_deltas = ctx->build.num_merge_deltas;
 	struct hashfd_options opts = { .sink = buf };
 	struct hashfile *f = hashfd_ext(r->hash_algo, -1, "<memory>", &opts);
-	struct chunkfile *cf = init_chunkfile(f);
+	struct chunkfile *cf;
+
+	f->skip_hash = ctx->live;
+	cf = init_chunkfile(f);
 
 	add_chunk(cf, GRAPH_ANCESTRY_CHUNKID_LAYER,
 		  hashsz + GRAPH_ANCESTRY_LAYER_WIDTH,
@@ -2287,6 +2307,187 @@ void write_commit_graph_ancestry(struct odb_source *source,
 	else
 		trace2_data_intmax("ancestry", r,
 				   "write-failed", 1);
+}
+
+/*
+ * Add c to the live commits unless a layer covers it or it is listed already.
+ * Returns -1, setting *reason, when c cannot be read or would exceed the limit.
+ */
+static int ancestry_live_add_commit(struct repository *r,
+				    const struct commit_graph_ancestry *top,
+				    struct commit *c, kh_oid_pos_t *index,
+				    struct commit_stack *commits,
+				    uint32_t limit, const char **reason)
+{
+	uint32_t pos;
+	khiter_t it;
+	int added;
+
+	if (is_null_oid(&c->object.oid) || repo_parse_commit(r, c)) {
+		*reason = "unreadable";
+		return -1;
+	}
+	if (ancestry_covers(top, c, &pos))
+		return 0;
+	/* A stored commit must not enter the live layer a second time. */
+	if (ancestry_missed(r, top, c)) {
+		*reason = "missed";
+		return -1;
+	}
+	it = kh_put_oid_pos(index, c->object.oid, &added);
+	if (!added)
+		return 0;
+	if (commits->nr >= limit) {
+		*reason = "limit";
+		return -1;
+	}
+	kh_value(index, it) = commits->nr;
+	commit_stack_push(commits, c);
+	return 0;
+}
+
+/*
+ * The commits that `tips` reach and no layer of top covers, in an order that
+ * lists parents first, with their parents' positions. Returns -1 when there
+ * are more than commitGraph.ancestryLiveLimit of them.
+ */
+static int ancestry_live_load(struct repository *r,
+			      const struct commit_graph_ancestry *top,
+			      struct commit **tips, size_t n,
+			      struct ancestry_write_context *ctx,
+			      struct commit ***out, kh_oid_pos_t *index)
+{
+	struct commit_stack commits = COMMIT_STACK_INIT;
+	struct commit **order;
+	struct commit_list *list = NULL;
+	size_t nr, parents_alloc = 0;
+	uint32_t base = ancestry_total(top);
+	int limit = 65536, ret = -1;
+
+	repo_config_get_int(r, "commitgraph.ancestrylivelimit", &limit);
+	if (limit <= 0)
+		return -1;
+
+	/* Collect the uncovered commits; each is indexed as it is found. */
+	for (size_t i = 0; i < n; i++)
+		if (ancestry_live_add_commit(r, top, tips[i], index, &commits,
+					     limit, &ctx->live_reason))
+			goto out;
+	for (size_t i = 0; i < commits.nr; i++)
+		for (struct commit_list *p = commits.items[i]->parents; p;
+		     p = p->next)
+			if (ancestry_live_add_commit(r, top, p->item, index,
+						     &commits, limit,
+						     &ctx->live_reason))
+				goto out;
+
+	/* Number the live commits parents first, after the covered ones. */
+	nr = commits.nr;
+	for (size_t i = nr; i--; )
+		commit_list_insert(commits.items[i], &list);
+	sort_in_topological_order(&list, REV_SORT_BY_COMMIT_DATE);
+	list = commit_list_reverse(list);
+	ALLOC_ARRAY(order, nr);
+	for (size_t i = 0; list; i++) {
+		order[i] = pop_commit(&list);
+		kh_value(index, kh_get_oid_pos(index, order[i]->object.oid)) = i;
+	}
+	ALLOC_ARRAY(ctx->sorted, nr);
+	ALLOC_ARRAY(ctx->parent_start, nr + 1);
+	for (size_t i = 0; i < nr; i++) {
+		ctx->sorted[i] = base + i;
+		ctx->parent_start[i] = ctx->num_parent_pos;
+		for (struct commit_list *p = order[i]->parents; p; p = p->next) {
+			khiter_t it = kh_get_oid_pos(index, p->item->object.oid);
+			uint32_t pos;
+
+			if (it != kh_end(index))
+				pos = base + kh_value(index, it);
+			else if (!ancestry_covers(top, p->item, &pos))
+				BUG("uncovered parent of a live commit");
+			ALLOC_GROW(ctx->parent_pos, ctx->num_parent_pos + 1,
+				   parents_alloc);
+			ctx->parent_pos[ctx->num_parent_pos++] = pos;
+		}
+	}
+	ctx->parent_start[nr] = ctx->num_parent_pos;
+	ctx->num_commits = nr;
+	*out = order;
+	ret = 0;
+out:
+	commit_stack_clear(&commits);
+	return ret;
+}
+
+/*
+ * Build a live layer over top for the commits that `tips` reach and no layer
+ * covers, as an append would, but in memory. Returns the new top, or NULL.
+ * The layer links to top directly, so the base layer ID in its ABAS chunk
+ * stays zero.
+ */
+struct commit_graph_ancestry *ancestry_build_live(
+	struct repository *r, struct commit_graph_ancestry *top,
+	struct commit **tips, size_t n)
+{
+	struct ancestry_write_context ctx = {
+		.r = r,
+		.g = r->objects->commit_graph,
+		.live = 1,
+		.base_store = top,
+		.base_num_commits = ancestry_total(top),
+		.build = ANCESTRY_BUILD_INIT,
+	};
+	struct commit_graph_ancestry *store = NULL;
+	struct commit **commits = NULL;
+	kh_oid_pos_t *index = kh_init_oid_pos();
+	struct strbuf buf = STRBUF_INIT;
+	enum ancestry_open_reason open_reason = ANCESTRY_OPEN_NONE;
+	int ret;
+
+	trace2_region_enter("ancestry", "live-build", r);
+	ret = ancestry_live_load(r, top, tips, n, &ctx, &commits, index);
+	if (!ret) {
+		ctx.total = ctx.base_num_commits + ctx.num_commits;
+		ret = ancestry_write_layer(&ctx);
+	}
+	if (!ret) {
+		ancestry_write_chunks_to(&ctx, &buf);
+		CALLOC_ARRAY(store, 1);
+		if (parse_commit_graph_ancestry(r, (unsigned char *)buf.buf,
+						buf.len, &ctx.g->oid, store,
+						&open_reason)) {
+			FREE_AND_NULL(store);
+			ret = -1;
+		}
+	}
+	if (store) {
+		size_t len;
+
+		store->live = 1;
+		store->map = strbuf_detach(&buf, &len);
+		store->map_size = len;
+		store->base_store = top;
+		store->live_commits = commits;
+		store->live_pos = index;
+		ancestry_set_base_chains(store);
+		ctx.r->objects->commit_graph->ancestry = store;
+		trace2_data_intmax("ancestry", r, "live-commits",
+				   store->num_commits);
+	} else {
+		free(commits);
+		kh_destroy_oid_pos(index);
+		trace2_data_string("ancestry", r, "live-fallback",
+				   ctx.live_reason ? ctx.live_reason :
+				   ctx.fallback_reason ?
+				   ancestry_write_reasons[ctx.fallback_reason].name :
+				   open_reason ?
+				   ancestry_open_reason_name(open_reason) :
+				   "limit");
+	}
+	strbuf_release(&buf);
+	ancestry_write_context_release(&ctx);
+	trace2_region_leave("ancestry", "live-build", r);
+	return store;
 }
 
 /*

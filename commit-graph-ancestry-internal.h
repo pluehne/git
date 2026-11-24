@@ -246,13 +246,13 @@ struct commit_graph_ancestry {
 	const unsigned char *merge_delta_index;
 	const unsigned char *merge_delta_data;
 	size_t merge_delta_data_size;
-	uint32_t num_commits;		/* this file's own commit count */
-	uint32_t base_num_commits;	/* commits in all files below */
+	uint32_t num_commits;		/* this layer's own commit count */
+	uint32_t base_num_commits;	/* commits in all layers below */
 	uint32_t num_checkpoints;	/* FULL and DELTA */
 	uint32_t num_merge_deltas;
 	uint32_t num_extended_chains;
 	uint32_t num_created_chains;
-	uint32_t base_chains;		/* chains created in all files below */
+	uint32_t base_chains;		/* chains created in all layers below */
 	struct object_id base_layer_oid;	/* the layer below */
 	/*
 	 * The checksum of the base layer's store: one graph layer can carry
@@ -262,8 +262,13 @@ struct commit_graph_ancestry {
 	struct object_id checksum;		/* this file's trailer */
 	/* next store down, or NULL at the base layer */
 	struct commit_graph_ancestry *base_store;
+	/* A live layer covers in memory what no stored layer does. */
+	struct commit **live_commits;	/* by position in this layer */
+	kh_oid_pos_t *live_pos;		/* object ID to position in layer */
 	uint64_t max_pairs;		/* pairs a walk gathers at most */
 	unsigned failed:1;
+	unsigned live:1;
+	unsigned live_failed:1;	/* a live layer over it could not be built */
 };
 
 /*
@@ -281,6 +286,13 @@ struct ancestry_cache {
 static inline uint32_t ancestry_total(const struct commit_graph_ancestry *top)
 {
 	return top->base_num_commits + top->num_commits;
+}
+
+/* Commits covered by stored layers, below the live layer if any. */
+static inline uint32_t ancestry_stored_total(
+	const struct commit_graph_ancestry *top)
+{
+	return top->live ? top->base_num_commits : ancestry_total(top);
 }
 
 /* EXTENDED entry `i`: chain ID, first chain position, and end slot. */
@@ -304,7 +316,7 @@ struct ancestry_pair {
 	uint32_t key, val;
 };
 
-/* Why a walk stopped, see ancestry_gather(). */
+/* Why a walk over stored layers stopped, see ancestry_gather(). */
 enum ancestry_stop {
 	ANCESTRY_STOP_ROOT,		/* after a root */
 	ANCESTRY_STOP_REACHED,		/* at a commit that the bound reaches */
@@ -364,6 +376,11 @@ struct ancestry_vec *ancestry_cache_get(struct ancestry_cache *c,
 void ancestry_cache_put(struct ancestry_cache *c, uint32_t walk,
 			struct ancestry_vec *v);
 void ancestry_cache_release(struct ancestry_cache *c);
+int ancestry_missed(struct repository *r,
+		    const struct commit_graph_ancestry *store,
+		    struct commit *c);
+int ancestry_covers(const struct commit_graph_ancestry *store,
+		    struct commit *c, uint32_t *pos);
 uint32_t ancestry_walk_of(const struct commit_graph_ancestry *top,
 			  uint32_t pos);
 const struct commit_graph_ancestry *ancestry_walk_entry(
@@ -373,9 +390,18 @@ void ancestry_chain_at(const struct commit_graph_ancestry *top,
 		       uint32_t pos, uint32_t *chain, uint32_t *cpos);
 uint32_t ancestry_count_at(const struct commit_graph_ancestry *top,
 			   uint32_t pos);
+int parse_commit_graph_ancestry(struct repository *r,
+				const unsigned char *data, size_t size,
+				const struct object_id *layer_oid,
+				struct commit_graph_ancestry *store,
+				enum ancestry_open_reason *reason);
+void ancestry_set_base_chains(struct commit_graph_ancestry *store);
 struct commit_graph_ancestry *open_commit_graph_ancestry_chain(
 	struct repository *r, const struct object_id *tip_oid,
 	uint32_t expected_total, enum ancestry_open_reason *reason_out);
+struct commit_graph_ancestry *ancestry_build_live(
+	struct repository *r, struct commit_graph_ancestry *top,
+	struct commit **tips, size_t n);
 struct ancestry_vec *
 ancestry_store_load(const unsigned char *p, const unsigned char *end,
 		    const struct ancestry_vec *delta);

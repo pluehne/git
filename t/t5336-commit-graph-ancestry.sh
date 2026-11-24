@@ -960,7 +960,42 @@ test_expect_success 'a history over the payload budget is declined' '
 		git commit-graph write --reachable --split=no-merge --ancestry \
 			--no-progress &&
 		ancestry_exists &&
-		git commit-graph verify --ancestry
+		git commit-graph verify --ancestry &&
+		# A live layer over the budget declines, and main walks.
+		git checkout -b twside2 tw1 &&
+		test_commit tw4 &&
+		git checkout -b twside2b tw1 &&
+		test_commit tw5 &&
+		git checkout main &&
+		git merge -m merge2 twside2 twside2b &&
+		test_env GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=1 \
+			ancestry_two_modes --walk --kind=merge_base \
+			merge-base --all main twside2 &&
+		test_grep "\"key\":\"live-fallback\",\"value\":\"too-wide\"" two-modes.tr &&
+		# A process that needs two live layers tries to build one once.
+		test_env GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=1 \
+			ancestry_two_modes --walk --kind=merge_base \
+			merge-base --octopus main twside2 twside2b &&
+		test "$(grep -c "\"key\":\"live-fallback\"" two-modes.tr)" = 1
+	)
+'
+
+test_expect_success 'a live layer over a missing commit declines' '
+	git init livemissing &&
+	(
+		cd livemissing &&
+		git config maintenance.auto false &&
+		test_commit lm1 &&
+		test_commit lm2 &&
+		ancestry_write &&
+		test_commit lm3 &&
+		test_commit lm4 &&
+		rm -f .git/objects/$(test_oid_to_path $(git rev-parse lm3)) &&
+		test_must_fail git -c commitGraph.readAncestry=false \
+			merge-base --all HEAD lm1 &&
+		test_must_fail env GIT_TRACE2_EVENT="$PWD/lm.tr" \
+			git merge-base --all HEAD lm1 &&
+		test_grep "\"key\":\"live-fallback\",\"value\":\"unreadable\"" lm.tr
 	)
 '
 
@@ -1533,9 +1568,11 @@ test_expect_success 'a top layer written without a store leaves the stores below
 		test_line_count = 3 "$graphdir/commit-graph-chain" &&
 		top=$(tail -n 1 "$graphdir/commit-graph-chain") &&
 		test_path_is_missing "$graphdir/graph-$top.ancestry" &&
-		# They serve the commits they cover, and decline the others.
+		# They serve the commits they cover and, without live layers,
+		# decline the others.
 		mb_check 1 s3 s2 &&
-		mb_check 0 s4 s3 &&
+		ancestry_two_modes --walk --kind=merge_base \
+			-c commitGraph.ancestryLiveLimit=0 merge-base --all s4 s3 &&
 		test_trace2_data ancestry merge-base uncovered <two-modes.tr &&
 		git commit-graph verify --ancestry 2>err &&
 		test_grep "the ancestry store covers 3 of 4 commits" err
@@ -1551,10 +1588,19 @@ test_expect_success 'a top layer written without a store leaves the stores below
 		test_grep "\"git\",\"commit-graph\",\"write\"" m.tr &&
 		git commit-graph verify --ancestry 2>err &&
 		test_must_be_empty err &&
-		mb_check 1 s4 s3
+		mb_check 1 s4 s3 &&
+		test "$(ancestry_stat two-modes.tr served_live)" = 0
 	)
 '
 
+test_expect_success 'a new split layer without --ancestry is served from a live layer' '
+	(
+		cd splitrepo &&
+		# a live layer covers the new graph layer, and the answer is exact
+		mb_check 1 s4 s3 &&
+		ancestry_live_fired two-modes.tr
+	)
+'
 
 test_expect_success 'a store that does not open is passed over for one below' '
 	rm -rf splitshadow &&
@@ -2479,6 +2525,7 @@ test_expect_success 'setup a delta layer over a base store' '
 	git init swapped-base &&
 	(
 		cd swapped-base &&
+		git config commitGraph.ancestryLiveLimit 0 &&
 		test_commit v1 &&
 		test_commit v2 &&
 		test_commit v3 &&
@@ -2684,6 +2731,7 @@ test_expect_success 'a missing tip layer ancestry store leaves the base serving'
 	git init tip-hole &&
 	(
 		cd tip-hole &&
+		git config commitGraph.ancestryLiveLimit 0 &&
 		test_commit p1 &&
 		test_commit p2 &&
 		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&

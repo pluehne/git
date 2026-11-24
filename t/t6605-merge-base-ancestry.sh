@@ -243,6 +243,127 @@ test_expect_success 'paranoid commit lookups do not return a missing merge base'
 	)
 '
 
+test_expect_success 'a tip pushed after the store write is served from a live layer' '
+	git checkout -q -b fr-tip refs/lin/tip &&
+	test_commit fr-one &&
+	test_commit fr-two &&
+	ancestry_two_modes --kind=merge_base \
+		merge-base --all refs/heads/fr-tip refs/lin/root &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'one process builds one live layer, then leaves the walk to answer' '
+	git init livestack &&
+	(
+		cd livestack &&
+		test_commit base &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		for b in one two three
+		do
+			git checkout -q -b $b base &&
+			test_commit $b || return 1
+		done &&
+		# --octopus asks for the merge bases of one pair after another
+		ancestry_two_modes merge-base --octopus one two three &&
+		test "$(ancestry_stat two-modes.tr served_live)" = 1 &&
+		test "$(ancestry_stat two-modes.tr declined)" = 1
+	)
+'
+
+test_expect_success 'a base pushed after the store write is served from a live layer' '
+	ancestry_two_modes --kind=merge_base \
+		merge-base --all refs/lin/root refs/heads/fr-tip &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'two uncovered endpoints get exact merge bases' '
+	git checkout -q -b fr-other refs/lin/c2 &&
+	test_commit fr-three &&
+	ancestry_two_modes --kind=merge_base \
+		merge-base --all refs/heads/fr-other refs/heads/fr-tip &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'a live layer over its limit falls back to the walk' '
+	ancestry_two_modes --walk -c commitGraph.ancestryLiveLimit=1 \
+		merge-base --all refs/lin/root refs/heads/fr-tip
+'
+
+test_expect_success 'the live layer limit counts uncovered tips' '
+	git branch -f fr-left refs/lin/tip &&
+	git branch -f fr-right refs/lin/tip &&
+	git checkout -q fr-left &&
+	test_commit fr-left-one &&
+	git checkout -q fr-right &&
+	test_commit fr-right-one &&
+	ancestry_two_modes --walk -c commitGraph.ancestryLiveLimit=1 \
+		merge-base --all refs/heads/fr-left refs/heads/fr-right &&
+	ancestry_two_modes -c commitGraph.ancestryLiveLimit=2 \
+		merge-base --all refs/heads/fr-left refs/heads/fr-right &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'merge-base is served when one endpoint is fresh' '
+	ancestry_two_modes merge-base refs/heads/fr-tip refs/lin/root &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'merge-base serves two fresh endpoints with disjoint histories' '
+	ancestry_two_modes merge-base refs/heads/fr-tip refs/heads/fr-other &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'a merge base born after the store write is found in a live layer' '
+	test_when_finished "rm -rf fmb" &&
+	git init fmb &&
+	(
+		cd fmb &&
+		git checkout -q -b trunk &&
+		test_commit m1 &&
+		test_commit m2 &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		test_commit nb &&
+		git checkout -q -b wing-a &&
+		test_commit wa &&
+		git checkout -q -b wing-b trunk &&
+		test_commit wb &&
+		ancestry_two_modes merge-base wing-a wing-b &&
+		git rev-parse nb >mb.expect &&
+		test_cmp mb.expect two-modes.actual &&
+		ancestry_live_fired two-modes.tr
+	)
+'
+
+test_expect_success 'mixed covered and live merge bases stay set-exact' '
+	test_when_finished "rm -rf fmix" &&
+	git init fmix &&
+	(
+		cd fmix &&
+		git checkout -q -b trunk &&
+		test_commit m1 &&
+		git branch side &&
+		test_commit m2 &&
+		git checkout -q side &&
+		test_commit s1 &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		git checkout -q trunk &&
+		test_commit n1 &&
+		git checkout -q -b wing-a &&
+		git merge -q -m wa side &&
+		git checkout -q -b wing-b n1 &&
+		git merge -q -m wb side &&
+		git -c commitGraph.readAncestry=false \
+			merge-base --all wing-a wing-b >mb.classic.raw &&
+		sort mb.classic.raw >mb.classic &&
+		GIT_TRACE2_EVENT="$PWD/fmix.tr" git -c commitGraph.readAncestry=true \
+			merge-base --all wing-a wing-b >mb.fast.raw &&
+		sort mb.fast.raw >mb.fast &&
+		test_cmp mb.classic mb.fast &&
+		test_line_count = 2 mb.fast &&
+		ancestry_live_fired fmix.tr
+	)
+'
+
 test_expect_success 'trace2 reports store statistics' '
 	for ref in $(git for-each-ref --format="%(refname)" refs/lin)
 	do

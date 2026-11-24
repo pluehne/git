@@ -397,6 +397,12 @@ ancestry_fired () {
 	test "$(ancestry_stat "$1" served)" -gt 0
 }
 
+# ancestry_live_fired <trace2-event-file>  -> the store answered a query
+# from a live layer over commits no stored layer covers
+ancestry_live_fired () {
+	test "$(ancestry_stat "$1" served_live)" -gt 0
+}
+
 # ancestry_two_modes [--walk] [--kind=<kind>] <git-args>...
 #
 # Run git with and without commitGraph.readAncestry and require the same

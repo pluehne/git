@@ -5,6 +5,15 @@ commitGraph.ancestryCheckpointSpacing::
 	on. Values below 1 are ignored, and values above 65536 count as
 	65536. Defaults to 2048.
 
+commitGraph.ancestryLiveLimit::
+	The most commits that no stored ancestry layer covers, such as
+	those pushed since the last commit-graph write, for which a query
+	builds a temporary ancestry layer in memory; queries that reach
+	more walk instead. A process builds at most one such layer, for
+	the first query that needs one, and later queries that need
+	commits beyond it walk. Values below 1 disable these layers.
+	Defaults to 65536.
+
 commitGraph.generationVersion::
 	Specifies the type of generation number version to use when writing
 	or reading the commit-graph file. If version 1 is specified, then
@@ -30,7 +39,8 @@ commitGraph.readAncestry::
 	If true, compute the merge bases of two commits, as `git merge-base`
 	and commands such as `git merge` and `git rebase` do, from the
 	commit-graph ancestry store where possible, and by walking otherwise,
-	such as for commits that no store covers. The store's merge bases
+	such as for more commits that no store covers than
+	`commitGraph.ancestryLiveLimit` allows. The store's merge bases
 	come newest first by committer date, ties in object ID order, so that
 	`git merge-base` without `--all` prints the newest when the store
 	answers. Ignored when `GIT_COMMIT_GRAPH_PARANOIA` is true, as the

@@ -241,15 +241,26 @@ void ancestry_cache_release(struct ancestry_cache *c)
 }
 
 /*
- * Set *pos to c's graph position. Returns 0 when no layer of the store covers
- * c, as for the commits of graph layers written on top of it. A parsed commit
+ * Set *pos to c's position: its graph position in the stored layers, or its
+ * position in a live layer. Returns 0 when no layer covers c. A parsed commit
  * not from the graph has COMMIT_NOT_FROM_GRAPH, beyond every store.
  */
-static int ancestry_covers(const struct commit_graph_ancestry *store,
-			   struct commit *c, uint32_t *pos)
+int ancestry_covers(const struct commit_graph_ancestry *store,
+		    struct commit *c, uint32_t *pos)
 {
 	*pos = commit_graph_position(c);
-	return *pos < ancestry_total(store);
+	if (*pos < ancestry_stored_total(store))
+		return 1;
+	for (; store && store->live; store = store->base_store) {
+		khiter_t it = kh_get_oid_pos(store->live_pos, c->object.oid);
+
+		if (it != kh_end(store->live_pos)) {
+			*pos = store->base_num_commits +
+			       kh_value(store->live_pos, it);
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* The layer owning global position `pos`, or NULL if none does. */
@@ -266,14 +277,17 @@ static const struct commit_graph_ancestry *ancestry_owner(
 }
 
 /* The commit at global `pos`, or NULL when no layer holds it. */
-static struct commit *ancestry_commit_at(
-	struct repository *r, const struct commit_graph_ancestry *store,
-	uint32_t pos)
+static struct commit *ancestry_commit_at(struct repository *r,
+					 const struct commit_graph_ancestry *top,
+					 uint32_t pos)
 {
+	const struct commit_graph_ancestry *store = ancestry_owner(top, pos);
 	struct object_id oid;
 
-	if (pos >= ancestry_total(store))
+	if (!store)
 		return NULL;
+	if (store->live)
+		return store->live_commits[pos - store->base_num_commits];
 	load_oid_from_graph(r->objects->commit_graph, pos, &oid);
 	return lookup_commit(r, &oid);
 }
@@ -504,11 +518,11 @@ static int ancestry_pair_table(struct chunkfile *cf, uint32_t id,
  * point `store` into it. Returns -1 with *reason set when it is stale or
  * malformed.
  */
-static int parse_commit_graph_ancestry(struct repository *r,
-				       const unsigned char *data, size_t size,
-				       const struct object_id *layer_oid,
-				       struct commit_graph_ancestry *store,
-				       enum ancestry_open_reason *reason)
+int parse_commit_graph_ancestry(struct repository *r,
+				const unsigned char *data, size_t size,
+				const struct object_id *layer_oid,
+				struct commit_graph_ancestry *store,
+				enum ancestry_open_reason *reason)
 {
 	size_t hashsz = r->hash_algo->rawsz;
 	struct chunkfile *cf = NULL;
@@ -734,8 +748,13 @@ void free_commit_graph_ancestry(struct commit_graph_ancestry *store)
 	while (store) {
 		struct commit_graph_ancestry *base = store->base_store;
 
-		if (store->map)
+		if (store->live) {
+			free(store->map);
+			free(store->live_commits);
+			kh_destroy_oid_pos(store->live_pos);
+		} else if (store->map) {
 			munmap(store->map, store->map_size);
+		}
 		free(store);
 		store = base;
 	}
@@ -747,7 +766,7 @@ void free_commit_graph_ancestry(struct commit_graph_ancestry *store)
  * record at most once, and a pair takes at least two bytes, which bounds the
  * pairs it can gather.
  */
-static void ancestry_set_base_chains(struct commit_graph_ancestry *store)
+void ancestry_set_base_chains(struct commit_graph_ancestry *store)
 {
 	struct commit_graph_ancestry *base = store->base_store;
 
@@ -834,7 +853,7 @@ fail:
  * they serve or decline and the work it took, and report them once at exit.
  */
 static struct ancestry_statistics {
-	intmax_t served, declined;
+	intmax_t served, served_live, declined;
 	intmax_t merge_base;
 	intmax_t reconstruct_steps, reconstruct_pairs;
 } ancestry_stats;
@@ -846,6 +865,8 @@ static void trace2_ancestry_statistics_atexit(void)
 
 	jw_object_begin(&jw, 0);
 	jw_object_intmax(&jw, "served", ancestry_stats.served);
+	jw_object_intmax(&jw, "served_live",
+			 ancestry_stats.served_live);
 	jw_object_intmax(&jw, "declined", ancestry_stats.declined);
 	jw_object_intmax(&jw, "merge_base", ancestry_stats.merge_base);
 	jw_object_intmax(&jw, "reconstruct_steps",
@@ -859,11 +880,13 @@ static void trace2_ancestry_statistics_atexit(void)
 	jw_release(&jw);
 }
 
-/* Count a query the store answered. */
-static void ancestry_served(intmax_t *kind)
+/* Count a query the store answered, from a live layer or not. */
+static void ancestry_served(intmax_t *kind, int live)
 {
 	ancestry_stats.served++;
 	(*kind)++;
+	if (live)
+		ancestry_stats.served_live++;
 }
 
 /* Count a query the store declined, and trace why. */
@@ -920,6 +943,42 @@ prepare_ancestry_store(struct repository *r)
 	trace2_data_string("ancestry", r,
 			   "open-failed", "no-store-opened");
 	return NULL;
+}
+
+/*
+ * The store, with a live layer for those of `commits` that no layer covers
+ * yet, unless it cannot be built. Returns NULL when there is no store.
+ */
+static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
+						    struct commit **commits,
+						    size_t n)
+{
+	struct commit_graph_ancestry *store = prepare_ancestry_store(r);
+
+	for (size_t i = 0; store && i < n; i++) {
+		struct commit_graph_ancestry *live;
+		uint32_t pos;
+
+		if (repo_parse_commit(r, commits[i]))
+			break;
+		if (ancestry_covers(store, commits[i], &pos))
+			continue;
+		if (ancestry_missed(r, store, commits[i]))
+			break;
+		/*
+		 * One live layer per process, and one attempt: stacking one per
+		 * query, as a command asking about one commit after another
+		 * would, costs more per layer, and a failed attempt would fail
+		 * again.
+		 */
+		if (store->live || store->live_failed)
+			return store;
+		live = ancestry_build_live(r, store, commits, n);
+		if (!live)
+			store->live_failed = 1;
+		return live ? live : store;
+	}
+	return store;
 }
 
 /* Entry `i` of an index chunk: a walk index and the end of its record. */
@@ -1563,6 +1622,7 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 				      struct commit_list **out)
 {
 	struct commit_graph_ancestry *store;
+	struct commit *pair[] = { a, b };
 	struct ancestry_vec *va = NULL, *vb = NULL;
 	struct ancestry_candidate *cand = NULL;
 	struct ancestry_candidate **order = NULL;
@@ -1577,15 +1637,15 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 
 	*out = NULL;
 	/*
-	 * Virtual commits from recursive merges have null oids and no graph
-	 * position, so leave them to the walk, as missing ones.
+	 * Virtual commits from recursive merges have null oids, which would
+	 * collide in a live layer, so leave them to the walk, as missing ones.
 	 */
 	if (!a || !b ||
 	    is_null_oid(&a->object.oid) || is_null_oid(&b->object.oid))
 		return -1;
 	if (repo_parse_commit(r, a) || repo_parse_commit(r, b))
 		return -1;
-	store = prepare_ancestry_store(r);
+	store = ancestry_cover(r, pair, 2);
 	if (!store)
 		return -1;
 	if (!ancestry_covers(store, a, &pa) || !ancestry_covers(store, b, &pb)) {
@@ -1666,7 +1726,9 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 	for (i = 0; i < bases.nr; i++)
 		tail = commit_list_append(bases.items[i], tail);
 	ret = 0;
-	ancestry_served(&ancestry_stats.merge_base);
+	ancestry_served(&ancestry_stats.merge_base,
+			pa >= ancestry_stored_total(store) ||
+			pb >= ancestry_stored_total(store));
 
 cleanup:
 	if (reason)
@@ -2103,4 +2165,19 @@ int verify_commit_graph_ancestry(struct repository *r, struct commit_graph *g,
 
 	free_commit_graph_ancestry(v.store);
 	return v.errors ? 1 : 0;
+}
+
+/*
+ * Whether c lies in a stored layer though ancestry_covers() missed it, as
+ * when it was parsed before the commit graph was loaded. Readers decline
+ * then rather than take it for unreachable or build it into a live layer.
+ */
+int ancestry_missed(struct repository *r,
+		    const struct commit_graph_ancestry *store,
+		    struct commit *c)
+{
+	uint32_t pos;
+
+	return repo_find_commit_pos_in_graph(r, c, &pos) &&
+	       pos < ancestry_stored_total(store);
 }

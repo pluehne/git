@@ -426,7 +426,7 @@ test_expect_success 'get_merge_bases_many:mixed-finite-infinity' '
 		echo "get_merge_bases_many(A,X):" &&
 		git rev-parse ps-X
 	} >expect &&
-	test_all_modes get_merge_bases_many &&
+	test_served_modes get_merge_bases_many &&
 	test_paint_down_steps 3 3 3 3
 '
 

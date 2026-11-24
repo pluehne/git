@@ -411,8 +411,8 @@ the stored ancestor counts and its parents' vectors -- the expensive
 full-reconstruction mode.
 
 GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=<n> makes ancestry store
-builds give up as too wide once their checkpoints and merge-deltas
-exceed <n> bytes.
+and live layer builds give up as too wide once their checkpoints and
+merge-deltas exceed <n> bytes.
 
 GIT_TEST_FSMONITOR=$PWD/t7519/fsmonitor-all exercises the fsmonitor
 code paths for utilizing a (hook based) file system monitor to speed up
