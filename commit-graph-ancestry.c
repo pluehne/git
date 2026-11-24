@@ -136,6 +136,9 @@ static inline int ancestry_pair_read(const unsigned char **p,
 	return i && *key <= prev ? -1 : 0;
 }
 
+/* Merge by binary search when src is this many times smaller than dst. */
+#define GRAPH_ANCESTRY_SEARCH_RATIO 16
+
 /*
  * Raise each of dst's chains to the maximum of dst and src, recording raises
  * in merge_delta, if not NULL, and *sum. Allocates only when dst grows.
@@ -150,29 +153,53 @@ void ancestry_vec_max_into(struct ancestry_vec *dst,
 	if (!src->nr)
 		return;
 
-	while (i < dst->nr && j < src->nr) {
-		if (dst->key[i] < src->key[j]) {
-			i++;
-		} else if (dst->key[i] > src->key[j]) {
+	/* Binary-search a much smaller src into dst. */
+	if ((uint64_t)src->nr * GRAPH_ANCESTRY_SEARCH_RATIO < dst->nr) {
+		for (j = 0; j < src->nr; j++) {
+			size_t lo = ancestry_vec_lower_bound(dst, src->key[j]);
+
+			if (lo < dst->nr && dst->key[lo] == src->key[j]) {
+				if (src->val[j] > dst->val[lo]) {
+					ancestry_fold_raise(merge_delta, sum,
+							    src->key[j],
+							    src->val[j],
+							    dst->val[lo]);
+					dst->val[lo] = src->val[j];
+				}
+			} else {
+				ancestry_fold_raise(merge_delta, sum,
+						    src->key[j],
+						    src->val[j], 0);
+				extra++;
+			}
+		}
+	} else {
+		while (i < dst->nr && j < src->nr) {
+			if (dst->key[i] < src->key[j]) {
+				i++;
+			} else if (dst->key[i] > src->key[j]) {
+				ancestry_fold_raise(merge_delta, sum,
+						    src->key[j],
+						    src->val[j], 0);
+				extra++;
+				j++;
+			} else {
+				if (src->val[j] > dst->val[i]) {
+					ancestry_fold_raise(merge_delta, sum,
+							    src->key[j],
+							    src->val[j],
+							    dst->val[i]);
+					dst->val[i] = src->val[j];
+				}
+				i++;
+				j++;
+			}
+		}
+		for (; j < src->nr; j++) {
 			ancestry_fold_raise(merge_delta, sum, src->key[j],
 					    src->val[j], 0);
 			extra++;
-			j++;
-		} else {
-			if (src->val[j] > dst->val[i]) {
-				ancestry_fold_raise(merge_delta, sum,
-						    src->key[j], src->val[j],
-						    dst->val[i]);
-				dst->val[i] = src->val[j];
-			}
-			i++;
-			j++;
 		}
-	}
-	for (; j < src->nr; j++) {
-		ancestry_fold_raise(merge_delta, sum, src->key[j],
-				    src->val[j], 0);
-		extra++;
 	}
 
 	if (!extra)
