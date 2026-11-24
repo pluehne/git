@@ -855,7 +855,7 @@ fail:
  */
 static struct ancestry_statistics {
 	intmax_t served, served_live, declined;
-	intmax_t count, ahead_behind, merge_base;
+	intmax_t count, ahead_behind, merge_base, containment;
 	intmax_t reconstruct_steps, reconstruct_pairs;
 } ancestry_stats;
 static int ancestry_stats_registered;
@@ -872,6 +872,7 @@ static void trace2_ancestry_statistics_atexit(void)
 	jw_object_intmax(&jw, "count", ancestry_stats.count);
 	jw_object_intmax(&jw, "ahead_behind", ancestry_stats.ahead_behind);
 	jw_object_intmax(&jw, "merge_base", ancestry_stats.merge_base);
+	jw_object_intmax(&jw, "containment", ancestry_stats.containment);
 	jw_object_intmax(&jw, "reconstruct_steps",
 			 ancestry_stats.reconstruct_steps);
 	jw_object_intmax(&jw, "reconstruct_pairs",
@@ -970,9 +971,8 @@ static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
 			break;
 		/*
 		 * One live layer per process, and one attempt: stacking one per
-		 * query, as a command asking about one commit after another
-		 * would, costs more per layer, and a failed attempt would fail
-		 * again.
+		 * query, as a fetch checking each updated ref would, costs more
+		 * per layer, and a failed attempt would fail again.
 		 */
 		if (store->live || store->live_failed)
 			return store;
@@ -1292,6 +1292,7 @@ int ancestry_gather(const struct commit_graph_ancestry *store,
 		    struct ancestry_gather *g)
 {
 	uint32_t steps = 0;
+	size_t before;
 	int ret = -1;
 
 	for (;;) {
@@ -1337,6 +1338,7 @@ int ancestry_gather(const struct commit_graph_ancestry *store,
 			break;
 		}
 
+		before = g->nr;
 		ALLOC_GROW(g->pairs, g->nr + 1, g->alloc);
 		g->pairs[g->nr].key = chain;
 		g->pairs[g->nr].val = cpos;
@@ -1344,6 +1346,12 @@ int ancestry_gather(const struct commit_graph_ancestry *store,
 		if ((flags & GRAPH_ANCESTRY_WALK_MERGE_DELTA) &&
 		    ancestry_collect_merge_delta(owner, w, &g->pairs, &g->nr,
 						 &g->alloc))
+			break;
+		for (size_t i = before; g->target_pos && i < g->nr; i++)
+			if (g->pairs[i].key == g->target_chain &&
+			    g->pairs[i].val >= g->target_pos)
+				ret = ANCESTRY_STOP_FOUND;
+		if (ret == ANCESTRY_STOP_FOUND)
 			break;
 
 		/* Paths are contiguous; only a path end looks up its parent. */
@@ -2315,6 +2323,38 @@ int verify_commit_graph_ancestry(struct repository *r, struct commit_graph *g,
 }
 
 /*
+ * Whether the covered commit at pos reaches chain position `cpos` on `chain`.
+ * Every entry a walk gathers bounds the vector from below, so the walk stops
+ * at the first that reaches it, and else reads the checkpoint it stops at.
+ */
+static int ancestry_reaches(const struct commit_graph_ancestry *store,
+			    uint32_t pos, uint32_t chain, uint32_t cpos)
+{
+	struct ancestry_gather g = { .target_chain = chain, .target_pos = cpos };
+	int ret;
+
+	ret = ancestry_gather(store, ancestry_walk_of(store, pos), NULL, NULL,
+			      NULL, &g);
+	if (ret == ANCESTRY_STOP_ROOT || ret == ANCESTRY_STOP_CHECKPOINT) {
+		ret = 0;
+		for (size_t i = 0; i < g.nr; i++)
+			if (g.pairs[i].key == chain && g.pairs[i].val >= cpos)
+				ret = 1;
+		if (!ret && g.root) {
+			struct ancestry_vec *v =
+				ancestry_store_load(g.root, g.root_end, NULL);
+
+			ret = v ? ancestry_vec_get(v, chain) >= cpos : -1;
+			ancestry_vec_unref(v);
+		}
+	} else {
+		ret = ret == ANCESTRY_STOP_FOUND ? 1 : -1;
+	}
+	free(g.pairs);
+	return ret;
+}
+
+/*
  * Whether c lies in a stored layer though ancestry_covers() missed it, as
  * when it was parsed before the commit graph was loaded. Readers decline
  * then rather than take it for unreachable or build it into a live layer.
@@ -2327,4 +2367,148 @@ int ancestry_missed(struct repository *r,
 
 	return repo_find_commit_pos_in_graph(r, c, &pos) &&
 	       pos < ancestry_stored_total(store);
+}
+
+int commit_graph_ancestry_reaches(struct repository *r,
+				  struct commit **tips, size_t n,
+				  struct commit *c)
+{
+	struct commit_graph_ancestry *store;
+	uint32_t pos, chain = 0, cpos = 0;
+	const char *reason = NULL;
+	int covered, ret = 0;
+
+	if (is_null_oid(&c->object.oid) || repo_parse_commit(r, c))
+		return -1;
+	/* One live layer for all tips, if they need one. */
+	store = ancestry_cover(r, tips, n);
+	if (!store)
+		return -1;
+	covered = ancestry_covers(store, c, &pos);
+	if (covered)
+		ancestry_chain_at(store, pos, &chain, &cpos);
+	else if (ancestry_missed(r, store, c)) {
+		reason = "uncovered";
+		ret = -1;
+		goto out;
+	}
+
+	/* Tip by tip, to stop at the first one that reaches c. */
+	for (size_t i = 0; i < n; i++) {
+		uint32_t tip_pos;
+		int reached;
+
+		if (!ancestry_covers(store, tips[i], &tip_pos)) {
+			reason = "uncovered";
+			reached = -1;
+		} else if (!covered) {
+			/* The live layer covers every commit the tips reach. */
+			reached = 0;
+		} else {
+			reached = cpos ? ancestry_reaches(store, tip_pos, chain,
+							  cpos) : -1;
+			if (reached < 0 && !reason)
+				reason = "reconstruct";
+		}
+		if (reached > 0) {
+			ret = 1;
+			break;
+		}
+		if (reached < 0)
+			ret = -1;
+	}
+out:
+	if (ret < 0)
+		ancestry_declined(r, "containment", reason);
+	else
+		ancestry_served(&ancestry_stats.containment, store->live);
+	return ret;
+}
+
+/*
+ * Membership probes against the union of several tips' ancestries, the
+ * per-chain maximum of their vectors. A live layer covers every commit the
+ * tips reach, so a commit that the store does not cover is not among them.
+ */
+
+struct ancestry_probe {
+	struct repository *r;
+	struct commit_graph_ancestry *store;
+	struct ancestry_vec *cone;
+};
+
+void ancestry_probe_free(struct ancestry_probe *probe)
+{
+	if (!probe)
+		return;
+	ancestry_vec_unref(probe->cone);
+	free(probe);
+}
+
+struct ancestry_probe *ancestry_probe_new(struct repository *r,
+					  struct commit_list *tips)
+{
+	struct commit_graph_ancestry *store;
+	struct ancestry_probe *probe;
+	struct commit_list *p;
+	struct commit **arr;
+	size_t n = commit_list_count(tips), i = 0;
+	const char *reason = "reconstruct";
+
+	if (!tips)
+		return NULL;
+	ALLOC_ARRAY(arr, n);
+	for (p = tips; p; p = p->next)
+		arr[i++] = p->item;
+	store = ancestry_cover(r, arr, n);
+	free(arr);
+	if (!store)
+		return NULL;
+
+	CALLOC_ARRAY(probe, 1);
+	probe->r = r;
+	probe->store = store;
+	probe->cone = ancestry_vec_new();
+
+	for (p = tips; p; p = p->next) {
+		struct ancestry_vec *vt;
+		uint32_t pos;
+
+		if (!ancestry_covers(store, p->item, &pos)) {
+			reason = "uncovered";
+			goto fail;
+		}
+		vt = ancestry_reconstruct(store, pos);
+		if (!vt)
+			goto fail;
+		ancestry_vec_max_into(probe->cone, vt, NULL, NULL);
+		ancestry_vec_unref(vt);
+	}
+	ancestry_served(&ancestry_stats.containment, store->live);
+	return probe;
+
+fail:
+	ancestry_declined(r, "containment", reason);
+	ancestry_probe_free(probe);
+	return NULL;
+}
+
+int ancestry_probe_contains(struct ancestry_probe *probe, struct commit *c)
+{
+	uint32_t pos, chain, cpos;
+
+	if (is_null_oid(&c->object.oid) || repo_parse_commit(probe->r, c))
+		return 0;
+	if (!ancestry_covers(probe->store, c, &pos)) {
+		if (!ancestry_missed(probe->r, probe->store, c))
+			return 0;
+		ancestry_declined(probe->r, "containment", "uncovered");
+		return -1;
+	}
+	ancestry_chain_at(probe->store, pos, &chain, &cpos);
+	if (!cpos) {
+		ancestry_declined(probe->r, "containment", "reconstruct");
+		return -1;
+	}
+	return ancestry_vec_get(probe->cone, chain) >= cpos;
 }

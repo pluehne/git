@@ -407,8 +407,8 @@ ancestry_live_fired () {
 #
 # Run git with and without commitGraph.readAncestry and require the same
 # output and exit code. Also require that the store answered a query, of
-# <kind> if given (count, ahead_behind, merge_base), or with --walk that it
-# answered none. The output is left in two-modes.actual.
+# <kind> if given (count, ahead_behind, merge_base, containment), or with
+# --walk that it answered none. The output is left in two-modes.actual.
 ancestry_two_modes () {
 	_op=-gt &&
 	_kind=served &&

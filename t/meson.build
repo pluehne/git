@@ -866,6 +866,7 @@ integration_tests = [
   't6601-path-walk.sh',
   't6602-ahead-behind-ancestry.sh',
   't6603-rev-list-count-ancestry.sh',
+  't6604-merged-filter-ancestry.sh',
   't6605-merge-base-ancestry.sh',
   't6700-tree-depth.sh',
   't7001-mv.sh',

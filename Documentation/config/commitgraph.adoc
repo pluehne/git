@@ -37,15 +37,17 @@ commitGraph.changedPaths::
 
 commitGraph.readAncestry::
 	If true, answer ahead/behind, commit-count (`git rev-list --count`),
-	and merge-base queries, as well as the counts against an upstream
-	that `git status` and `git branch -vv` show, from the commit-graph
-	ancestry store where possible, and by walking otherwise, such as for
-	more commits that no store covers than `commitGraph.ancestryLiveLimit`
-	allows. The store's counts are exact, also where clock skew makes the
-	walk count too many, and its merge bases come newest first by
-	committer date, ties in object ID order, so that `git merge-base`
-	without `--all` prints the newest when the store answers.
-	Independent of `commitGraph.writeAncestry`. Defaults to false.
+	merge-base, ancestor (such as `git merge-base --is-ancestor` and
+	fast-forward checks), and `--merged`/`--no-merged` queries, as well as
+	the counts against an upstream that `git status` and `git branch -vv`
+	show, from the commit-graph ancestry store where possible, and by
+	walking otherwise, such as for more commits that no store covers than
+	`commitGraph.ancestryLiveLimit` allows. The store's counts are exact,
+	also where clock skew makes the walk count too many, and its merge
+	bases come newest first by committer date, ties in object ID order, so
+	that `git merge-base` without `--all` prints the newest when the store
+	answers. Independent of `commitGraph.writeAncestry`. Defaults to
+	false.
 
 commitGraph.readChangedPaths::
 	Deprecated. Equivalent to commitGraph.changedPathsVersion=-1 if true, and

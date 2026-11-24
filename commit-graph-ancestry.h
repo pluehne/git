@@ -4,15 +4,17 @@
 #include "commit-graph.h"
 
 struct ahead_behind_count;
+struct ancestry_probe;
 struct commit;
 struct commit_graph_ancestry;
 struct commit_list;
 struct repository;
 
 /*
- * The commit-graph ancestry store answers ancestor counts, ahead-behind, and
- * merge-base queries without walking history. It is written along with the
- * commit graph, and keyed to its layers' checksums. See
+ * The commit-graph ancestry store answers ancestor counts, ahead-behind, merge
+ * bases, and whether commits are reachable from others (as for --merged)
+ * without walking history. It is written along with the commit graph, and
+ * keyed to its layers' checksums. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
  */
 
@@ -76,5 +78,23 @@ int commit_graph_ancestry_count_symmetric(struct repository *r,
 					  struct commit *right,
 					  uint32_t *left_only,
 					  uint32_t *right_only);
+
+/*
+ * Whether any of tips reaches c, or -1 when the store cannot answer. Stops at
+ * the first tip that reaches c, without reconstructing any tip's vector.
+ */
+int commit_graph_ancestry_reaches(struct repository *r,
+				  struct commit **tips, size_t n,
+				  struct commit *c);
+
+/*
+ * Whether commits are reachable from any of a set of tips, without a walk.
+ * ancestry_probe_new() returns NULL and ancestry_probe_contains() -1 when the
+ * store cannot answer.
+ */
+struct ancestry_probe *ancestry_probe_new(struct repository *r,
+					  struct commit_list *tips);
+int ancestry_probe_contains(struct ancestry_probe *probe, struct commit *c);
+void ancestry_probe_free(struct ancestry_probe *probe);
 
 #endif /* COMMIT_GRAPH_ANCESTRY_H */

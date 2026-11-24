@@ -249,7 +249,7 @@ test_expect_success 'ref_newer:miss' '
 	B:commit-4-9
 	EOF
 	echo "ref_newer(A,B):0" >expect &&
-	test_all_modes ref_newer
+	test_served_modes ref_newer
 '
 
 test_expect_success 'ref_newer:hit' '
@@ -258,7 +258,7 @@ test_expect_success 'ref_newer:hit' '
 	B:commit-2-3
 	EOF
 	echo "ref_newer(A,B):1" >expect &&
-	test_all_modes ref_newer
+	test_served_modes ref_newer
 '
 
 test_expect_success 'in_merge_bases:hit' '
@@ -267,7 +267,7 @@ test_expect_success 'in_merge_bases:hit' '
 	B:commit-8-8
 	EOF
 	echo "in_merge_bases(A,B):1" >expect &&
-	test_all_modes in_merge_bases
+	test_served_modes in_merge_bases
 '
 
 test_expect_success 'in_merge_bases:miss' '
@@ -276,7 +276,7 @@ test_expect_success 'in_merge_bases:miss' '
 	B:commit-5-9
 	EOF
 	echo "in_merge_bases(A,B):0" >expect &&
-	test_all_modes in_merge_bases
+	test_served_modes in_merge_bases
 '
 
 test_expect_success 'in_merge_bases_many:hit' '
@@ -286,7 +286,7 @@ test_expect_success 'in_merge_bases_many:hit' '
 	X:commit-5-7
 	EOF
 	echo "in_merge_bases_many(A,X):1" >expect &&
-	test_all_modes in_merge_bases_many
+	test_served_modes in_merge_bases_many
 '
 
 test_expect_success 'in_merge_bases_many:miss' '
@@ -296,7 +296,7 @@ test_expect_success 'in_merge_bases_many:miss' '
 	X:commit-8-6
 	EOF
 	echo "in_merge_bases_many(A,X):0" >expect &&
-	test_all_modes in_merge_bases_many
+	test_served_modes in_merge_bases_many
 '
 
 test_expect_success 'in_merge_bases_many:miss-heuristic' '
@@ -306,7 +306,7 @@ test_expect_success 'in_merge_bases_many:miss-heuristic' '
 	X:commit-6-6
 	EOF
 	echo "in_merge_bases_many(A,X):0" >expect &&
-	test_all_modes in_merge_bases_many
+	test_served_modes in_merge_bases_many
 '
 
 test_expect_success 'in_merge_bases_many:self' '
@@ -316,7 +316,7 @@ test_expect_success 'in_merge_bases_many:self' '
 	X:commit-6-8
 	EOF
 	echo "in_merge_bases_many(A,X):1" >expect &&
-	test_all_modes in_merge_bases_many &&
+	test_served_modes in_merge_bases_many &&
 	test_paint_down_steps 45 1 25 1
 '
 
@@ -328,7 +328,7 @@ test_expect_success 'is_descendant_of:hit' '
 	X:commit-1-1
 	EOF
 	echo "is_descendant_of(A,X):1" >expect &&
-	test_all_modes is_descendant_of
+	test_served_modes is_descendant_of
 '
 
 test_expect_success 'is_descendant_of:miss' '
@@ -339,7 +339,7 @@ test_expect_success 'is_descendant_of:miss' '
 	X:commit-7-6
 	EOF
 	echo "is_descendant_of(A,X):0" >expect &&
-	test_all_modes is_descendant_of
+	test_served_modes is_descendant_of
 '
 
 test_expect_success 'get_merge_bases_many' '
@@ -818,7 +818,7 @@ test_expect_success 'for-each-ref merged:linear' '
 	refs/heads/commit-1-5
 	refs/heads/commit-1-8
 	EOF
-	run_all_modes git for-each-ref --merged=commit-1-9 \
+	run_served_modes git for-each-ref --merged=commit-1-9 \
 		--format="%(refname)" --stdin
 '
 
@@ -835,7 +835,7 @@ test_expect_success 'for-each-ref merged:all' '
 	refs/heads/commit-4-2
 	refs/heads/commit-4-4
 	EOF
-	run_all_modes git for-each-ref --merged=commit-5-5 \
+	run_served_modes git for-each-ref --merged=commit-5-5 \
 		--format="%(refname)" --stdin
 '
 
@@ -850,7 +850,7 @@ test_expect_success 'for-each-ref ahead-behind:some' '
 	refs/heads/commit-1-1
 	refs/heads/commit-5-3
 	EOF
-	run_all_modes git for-each-ref --merged=commit-9-6 \
+	run_served_modes git for-each-ref --merged=commit-9-6 \
 		--format="%(refname)" --stdin
 '
 
@@ -867,7 +867,7 @@ test_expect_success 'for-each-ref merged:some, multibase' '
 	refs/heads/commit-4-8
 	refs/heads/commit-5-3
 	EOF
-	run_all_modes git for-each-ref \
+	run_served_modes git for-each-ref \
 		--merged=commit-5-8 \
 		--merged=commit-8-5 \
 		--format="%(refname)" \
@@ -881,7 +881,7 @@ test_expect_success 'for-each-ref merged:none' '
 	refs/heads/commit-9-9
 	EOF
 	>expect &&
-	run_all_modes git for-each-ref --merged=commit-8-4 \
+	run_served_modes git for-each-ref --merged=commit-8-4 \
 		--format="%(refname)" --stdin
 '
 
@@ -898,7 +898,7 @@ test_expect_success 'for-each-ref merged:duplicate, all reachable' '
 	refs/heads/dup-a
 	refs/heads/dup-b
 	EOF
-	run_all_modes git for-each-ref --merged=commit-5-5 \
+	run_served_modes git for-each-ref --merged=commit-5-5 \
 		--format="%(refname)" --stdin
 '
 
@@ -909,7 +909,7 @@ test_expect_success 'for-each-ref merged:duplicate, none reachable' '
 	refs/heads/commit-9-9
 	EOF
 	>expect &&
-	run_all_modes git for-each-ref --merged=commit-2-2 \
+	run_served_modes git for-each-ref --merged=commit-2-2 \
 		--format="%(refname)" --stdin
 '
 
@@ -926,7 +926,7 @@ test_expect_success 'for-each-ref merged:duplicate at min generation' '
 	refs/heads/dup-c
 	refs/heads/dup-d
 	EOF
-	run_all_modes git for-each-ref --merged=commit-5-5 \
+	run_served_modes git for-each-ref --merged=commit-5-5 \
 		--format="%(refname)" --stdin
 '
 

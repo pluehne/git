@@ -651,6 +651,40 @@ int repo_get_merge_bases(struct repository *r,
 }
 
 /*
+ * Whether the ancestry store finds any of `targets` reachable from `commit`.
+ * Returns -1 when it cannot answer.
+ */
+static int ancestry_reaches_any(struct repository *r, struct commit *commit,
+				struct commit_list *targets)
+{
+	struct commit_list tip = { commit, NULL };
+	struct ancestry_probe *probe;
+	int ret = 0;
+
+	if (!commit_graph_ancestry_enabled(r))
+		return -1;
+	/* A probe would reconstruct the tip's vector first. */
+	if (!targets->next)
+		return commit_graph_ancestry_reaches(r, &commit, 1,
+						     targets->item);
+	probe = ancestry_probe_new(r, &tip);
+	if (!probe)
+		return -1;
+	for (; targets; targets = targets->next) {
+		int reached = ancestry_probe_contains(probe, targets->item);
+
+		if (reached > 0) {
+			ret = 1;
+			break;
+		}
+		if (reached < 0)
+			ret = -1;
+	}
+	ancestry_probe_free(probe);
+	return ret;
+}
+
+/*
  * Is "commit" a descendant of one of the elements on the "with_commit" list?
  */
 int repo_is_descendant_of(struct repository *r,
@@ -664,7 +698,9 @@ int repo_is_descendant_of(struct repository *r,
 		struct commit_list *from_list = NULL;
 		int result;
 		commit_list_insert(commit, &from_list);
-		result = can_all_from_reach(from_list, with_commit, 0);
+		result = ancestry_reaches_any(r, commit, with_commit);
+		if (result < 0)
+			result = can_all_from_reach(from_list, with_commit, 0);
 		commit_list_free(from_list);
 		return result;
 	} else {
@@ -711,6 +747,14 @@ int repo_in_merge_bases_many(struct repository *r, struct commit *commit,
 	generation = commit_graph_generation(commit);
 	if (generation > max_generation)
 		return ret;
+
+	if (nr_reference && commit_graph_ancestry_enabled(r)) {
+		ret = commit_graph_ancestry_reaches(r, reference, nr_reference,
+						    commit);
+		if (ret >= 0)
+			return ret;
+		ret = 0;
+	}
 
 	if (paint_down_to_common(r, commit,
 				 nr_reference, reference,
@@ -1328,9 +1372,30 @@ void tips_reachable_from_bases(struct repository *r,
 	size_t min_generation_index = 0;
 	timestamp_t min_generation;
 	struct commit_list *stack = NULL;
+	struct ancestry_probe *probe;
 
 	if (!bases || !tips || !tips_nr)
 		return;
+
+	/* Answer every tip from one fold over the bases. */
+	probe = commit_graph_ancestry_enabled(r) ?
+		ancestry_probe_new(r, bases) : NULL;
+	if (probe) {
+		size_t i;
+
+		/* The walk below keeps the marks of tips the probe found. */
+		for (i = 0; i < tips_nr; i++) {
+			int reached = ancestry_probe_contains(probe, tips[i]);
+
+			if (reached < 0)
+				break;
+			if (reached)
+				tips[i]->object.flags |= mark;
+		}
+		ancestry_probe_free(probe);
+		if (i == tips_nr)
+			return;
+	}
 
 	/*
 	 * Do a depth-first search starting at 'bases' to search for the

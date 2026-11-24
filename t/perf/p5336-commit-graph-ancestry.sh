@@ -45,6 +45,11 @@ do
 			refs/ancestry-perf/far HEAD
 	'
 
+	test_perf "merge-base --is-ancestor ($mode)" '
+		git -c commitGraph.readAncestry=$reads merge-base --is-ancestor \
+			refs/ancestry-perf/far HEAD
+	'
+
 	test_perf "rev-list --count ($mode)" '
 		git -c commitGraph.readAncestry=$reads rev-list --count HEAD
 	'
@@ -62,6 +67,11 @@ do
 	test_perf "for-each-ref ahead-behind ($mode)" '
 		git -c commitGraph.readAncestry=$reads for-each-ref \
 			--format="%(ahead-behind:HEAD)" --stdin <refs
+	'
+
+	test_perf "for-each-ref --merged ($mode)" '
+		git -c commitGraph.readAncestry=$reads for-each-ref \
+			--merged=HEAD --stdin <refs
 	'
 done
 

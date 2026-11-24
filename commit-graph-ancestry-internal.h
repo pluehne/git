@@ -323,6 +323,7 @@ enum ancestry_stop {
 	ANCESTRY_STOP_CACHED,		/* at a vector in the cache */
 	ANCESTRY_STOP_BASE_VECTOR,	/* at a reconstructed base vector */
 	ANCESTRY_STOP_CHECKPOINT,	/* at a checkpoint */
+	ANCESTRY_STOP_FOUND,		/* at an entry reaching the target */
 };
 
 struct ancestry_gather {
@@ -332,6 +333,8 @@ struct ancestry_gather {
 	/* the FULL checkpoint that a checkpoint stop resolves to */
 	const unsigned char *root, *root_end;
 	uint32_t root_w;
+	/* with a target position, stop at an entry that reaches it */
+	uint32_t target_chain, target_pos;
 };
 
 /*

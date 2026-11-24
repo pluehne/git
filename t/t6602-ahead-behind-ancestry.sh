@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='ancestry-store ahead/behind and rev-list --left-right, with and without the store'
+test_description='ancestry-store ahead/behind, rev-list --left-right, and ancestor checks'
 
 . ./test-lib.sh
 . "$TEST_DIRECTORY"/lib-chunk.sh
@@ -71,6 +71,52 @@ test_expect_success 'counts against an upstream come from the store' '
 	ancestry_two_modes --kind=count \
 		status --porcelain=v2 --branch --untracked-files=no &&
 	test_grep "^# branch.ab +2 -2" two-modes.actual
+'
+
+test_expect_success 'ancestor checks come from the store' '
+	ancestry_two_modes --kind=containment \
+		merge-base --is-ancestor refs/lin/root refs/lin/tip &&
+	ancestry_two_modes --kind=containment \
+		merge-base --is-ancestor refs/lin/tip refs/lin/root &&
+	ancestry_two_modes --kind=containment \
+		merge-base --is-ancestor refs/xx/t1 refs/xx/t2 &&
+	ancestry_two_modes --kind=containment \
+		merge-base --is-ancestor refs/xx/a refs/xx/t2 &&
+	ancestry_two_modes --kind=containment \
+		merge-base --is-ancestor refs/dis/t1 refs/dis/t2
+'
+
+test_expect_success 'ancestor checks stop early or read one checkpoint chain' '
+	git init anc-checkpoint &&
+	(
+		cd anc-checkpoint &&
+		test_commit base &&
+		git branch -M main &&
+		git checkout -q -b side &&
+		test_commit s1 &&
+		test_commit s2 &&
+		test_commit s3 &&
+		git checkout -q main &&
+		test_commit m0 &&
+		git merge -q --no-ff -m merge side &&
+		git tag merge &&
+		test_commit_bulk 12 &&
+		git checkout -q side &&
+		test_commit s4 &&
+		git checkout -q main &&
+		git -c commitGraph.ancestryCheckpointSpacing=2 \
+			commit-graph write --reachable --ancestry --no-progress &&
+		# on the walk path, and in the merge-delta of the walk
+		ancestry_two_modes --kind=containment \
+			merge-base --is-ancestor merge main &&
+		ancestry_two_modes --kind=containment \
+			merge-base --is-ancestor s3 merge &&
+		# only in the side chain of a checkpoint below main
+		ancestry_two_modes --kind=containment \
+			merge-base --is-ancestor s2 main &&
+		ancestry_two_modes --kind=containment \
+			merge-base --is-ancestor s4 main
+	)
 '
 
 test_expect_success 'an un-graphed tip falls back to the walk' '
