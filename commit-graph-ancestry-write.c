@@ -52,8 +52,8 @@ static void ancestry_flush_bits(struct ancestry_bit_writer *w)
 #define GRAPH_ANCESTRY_FULL_SPACING 4
 
 /*
- * Sort keys by generation, then commit date, then position. Commits that tie
- * on both are unrelated, so the position only makes the order deterministic.
+ * Sort keys by generation, then commit date, with a stable LSD radix sort.
+ * Commits that tie are unrelated, so their order does not matter.
  */
 struct gen_sort_key {
 	timestamp_t gen;
@@ -61,15 +61,56 @@ struct gen_sort_key {
 	uint32_t pos;
 };
 
-static int gen_sort_key_cmp(const void *va, const void *vb)
+static void gen_radix_pass(const struct gen_sort_key *src,
+			   struct gen_sort_key *dst, uint32_t nr,
+			   int shift, int use_date, uint32_t *count)
 {
-	const struct gen_sort_key *a = va, *b = vb;
+	uint32_t i, sum = 0;
 
-	if (a->gen != b->gen)
-		return a->gen < b->gen ? -1 : 1;
-	if (a->date != b->date)
-		return a->date < b->date ? -1 : 1;
-	return a->pos < b->pos ? -1 : a->pos > b->pos;
+	memset(count, 0, st_mult(sizeof(*count), 65536));
+	for (i = 0; i < nr; i++) {
+		timestamp_t key = use_date ? src[i].date : src[i].gen;
+		count[(key >> shift) & 0xffff]++;
+	}
+	for (i = 0; i < 65536; i++) {
+		uint32_t c = count[i];
+		count[i] = sum;
+		sum += c;
+	}
+	for (i = 0; i < nr; i++) {
+		timestamp_t key = use_date ? src[i].date : src[i].gen;
+		dst[count[(key >> shift) & 0xffff]++] = src[i];
+	}
+}
+
+static void ancestry_gen_radix_sort(struct gen_sort_key *keys, uint32_t nr)
+{
+	struct gen_sort_key *tmp, *cur = keys, *other;
+	timestamp_t max[2] = { 0, 0 };
+	uint32_t *count;
+
+	if (nr < 2)
+		return;
+	for (uint32_t i = 0; i < nr; i++) {
+		max[0] = keys[i].date > max[0] ? keys[i].date : max[0];
+		max[1] = keys[i].gen > max[1] ? keys[i].gen : max[1];
+	}
+
+	ALLOC_ARRAY(tmp, nr);
+	ALLOC_ARRAY(count, 65536);
+	other = tmp;
+	/* Secondary key (date) first, then primary (generation). */
+	for (int key = 0; key < 2; key++)
+		for (int shift = 0;
+		     shift < 8 * (int)sizeof(timestamp_t) && max[key] >> shift;
+		     shift += 16) {
+			gen_radix_pass(cur, other, nr, shift, key == 0, count);
+			SWAP(cur, other);
+		}
+	if (cur != keys)
+		COPY_ARRAY(keys, cur, nr);
+	free(tmp);
+	free(count);
 }
 
 /*
@@ -1751,7 +1792,7 @@ static int ancestry_write_load(struct ancestry_write_context *ctx)
 		}
 	}
 
-	QSORT(keys, nr, gen_sort_key_cmp);
+	ancestry_gen_radix_sort(keys, nr);
 	ALLOC_ARRAY(ctx->sorted, nr);
 	ALLOC_ARRAY(ctx->parent_start, (size_t)nr + 1);
 	ALLOC_ARRAY(ctx->parent_pos, num_parents);
