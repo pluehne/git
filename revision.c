@@ -4077,7 +4077,8 @@ int prepare_revision_walk(struct rev_info *revs)
 	/*
 	 * Which commits the walk shows, and how it simplifies history,
 	 * depends on which commits are UNINTERESTING (see process_parents());
-	 * let the ancestry store tell.
+	 * let the ancestry store tell. A live layer covers the shown tips,
+	 * too, for a second walk with the roles swapped, as in git-cherry(1).
 	 */
 	if (!revs->exclude_first_parent_only &&
 	    commit_graph_ancestry_enabled(revs->repo)) {
@@ -4086,7 +4087,8 @@ int prepare_revision_walk(struct rev_info *revs)
 		for (p = revs->commits; p; p = p->next)
 			if (p->item->object.flags & UNINTERESTING)
 				commit_list_insert(p->item, &excluded);
-		revs->ancestry_excluded = ancestry_probe_new(revs->repo, excluded);
+		revs->ancestry_excluded = ancestry_probe_new(revs->repo, excluded,
+							     revs->commits);
 		commit_list_free(excluded);
 		for (p = revs->commits; revs->ancestry_excluded && p; p = p->next)
 			mark_excluded(revs, p->item);

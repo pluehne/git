@@ -90,10 +90,13 @@ int commit_graph_ancestry_reaches(struct repository *r,
 /*
  * Whether commits are reachable from any of a set of tips, without a walk.
  * ancestry_probe_new() returns NULL and ancestry_probe_contains() -1 when the
- * store cannot answer.
+ * store cannot answer. A live layer that the probe builds also covers the
+ * commits in `also`, if it can, so that later queries in the process can use
+ * it.
  */
 struct ancestry_probe *ancestry_probe_new(struct repository *r,
-					  struct commit_list *tips);
+					  struct commit_list *tips,
+					  struct commit_list *also);
 int ancestry_probe_contains(struct ancestry_probe *probe, struct commit *c);
 void ancestry_probe_free(struct ancestry_probe *probe);
 

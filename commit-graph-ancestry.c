@@ -952,10 +952,13 @@ prepare_ancestry_store(struct repository *r)
 /*
  * The store, with a live layer for those of `commits` that no layer covers
  * yet, unless it cannot be built. Returns NULL when there is no store.
+ *
+ * A live layer also covers the first `n_also` commits after `commits`, if it
+ * can, as later queries in the same process may ask about them.
  */
-static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
-						    struct commit **commits,
-						    size_t n)
+static struct commit_graph_ancestry *ancestry_cover_also(struct repository *r,
+							 struct commit **commits,
+							 size_t n, size_t n_also)
 {
 	struct commit_graph_ancestry *store = prepare_ancestry_store(r);
 
@@ -976,12 +979,22 @@ static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
 		 */
 		if (store->live || store->live_failed)
 			return store;
-		live = ancestry_build_live(r, store, commits, n);
+		live = n_also ? ancestry_build_live(r, store, commits,
+						    n + n_also) : NULL;
+		if (!live)
+			live = ancestry_build_live(r, store, commits, n);
 		if (!live)
 			store->live_failed = 1;
 		return live ? live : store;
 	}
 	return store;
+}
+
+static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
+						    struct commit **commits,
+						    size_t n)
+{
+	return ancestry_cover_also(r, commits, n, 0);
 }
 
 /*
@@ -2571,21 +2584,25 @@ out:
 }
 
 struct ancestry_probe *ancestry_probe_new(struct repository *r,
-					  struct commit_list *tips)
+					  struct commit_list *tips,
+					  struct commit_list *also)
 {
 	struct commit_graph_ancestry *store;
 	struct ancestry_probe *probe;
 	struct commit_list *p;
 	struct commit **arr;
-	size_t n = commit_list_count(tips), i = 0;
+	size_t n = commit_list_count(tips), n_also = commit_list_count(also);
+	size_t i = 0;
 	const char *reason = "fold";
 
 	if (!tips)
 		return NULL;
-	ALLOC_ARRAY(arr, n);
+	ALLOC_ARRAY(arr, st_add(n, n_also));
 	for (p = tips; p; p = p->next)
 		arr[i++] = p->item;
-	store = ancestry_cover(r, arr, n);
+	for (p = also; p; p = p->next)
+		arr[i++] = p->item;
+	store = ancestry_cover_also(r, arr, n, n_also);
 	free(arr);
 	if (!store)
 		return NULL;

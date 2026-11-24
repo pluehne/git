@@ -667,7 +667,7 @@ static int ancestry_reaches_any(struct repository *r, struct commit *commit,
 	if (!targets->next)
 		return commit_graph_ancestry_reaches(r, &commit, 1,
 						     targets->item);
-	probe = ancestry_probe_new(r, &tip);
+	probe = ancestry_probe_new(r, &tip, NULL);
 	if (!probe)
 		return -1;
 	for (; targets; targets = targets->next) {
@@ -1379,7 +1379,7 @@ void tips_reachable_from_bases(struct repository *r,
 
 	/* Answer every tip from one fold over the bases. */
 	probe = commit_graph_ancestry_enabled(r) ?
-		ancestry_probe_new(r, bases) : NULL;
+		ancestry_probe_new(r, bases, NULL) : NULL;
 	if (probe) {
 		size_t i;
 

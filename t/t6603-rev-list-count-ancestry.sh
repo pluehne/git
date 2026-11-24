@@ -358,6 +358,37 @@ test_expect_success 'the store decides exclusion for many excluded tips' '
 	)
 '
 
+test_expect_success 'a second walk with the roles swapped uses the same live layer' '
+	# git cherry U H walks H..U first, then U..H; one live layer per
+	# process must cover both U and H, which no stored layer covers.
+	git init swap &&
+	(
+		cd swap &&
+		test_commit_bulk --id=b 3 &&
+		ancestry_write &&
+		git checkout -q -b side &&
+		test_commit s1 &&
+		test_commit s2 &&
+		git checkout -q - &&
+		test_commit u1 &&
+		git -c commitGraph.readAncestry=false cherry HEAD side >expect &&
+		GIT_TRACE2_EVENT="$PWD/cherry.tr" git cherry HEAD side >actual &&
+		test_cmp expect actual &&
+		test_grep "\"key\":\"live-commits\"" cherry.tr &&
+		test_grep ! "\"value\":\"uncovered\"" cherry.tr
+	)
+'
+
+test_expect_success 'a live layer over too many shown tips covers the excluded ones' '
+	(
+		cd swap &&
+		GIT_TRACE2_EVENT="$PWD/limit.tr" git \
+			-c commitGraph.ancestryLiveLimit=2 cherry HEAD side >actual &&
+		test_cmp expect actual &&
+		test_grep "\"key\":\"live-commits\",\"value\":\"2\"" limit.tr
+	)
+'
+
 test_expect_success 'range walks ask the store which commits they exclude' '
 	# Without skew the walk shows the same commits either way; the
 	# probe statistics tell that the store decided.
