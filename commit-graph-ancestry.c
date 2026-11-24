@@ -1989,9 +1989,9 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 	struct commit *pair[] = { a, b };
 	struct ancestry_walk_result res[2] = { 0 };
 	struct ancestry_min_iter it;
-	struct ancestry_candidate *cand = NULL;
+	struct ancestry_candidate best_cand = { 0 }, *cand = &best_cand;
 	struct ancestry_candidate **order = NULL;
-	size_t ncand = 0, cand_alloc = 0;
+	size_t ncand, nshared = 0;
 	struct commit_stack bases = COMMIT_STACK_INIT;
 	size_t i;
 	struct commit_list **tail = out;
@@ -2026,7 +2026,11 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 		goto cleanup;
 	}
 
-	/* One candidate per shared chain, at the lower of the two positions. */
+	/*
+	 * One candidate per shared chain. A first pass sums their positions
+	 * and finds the one with the most ancestors, so that the common case
+	 * of a single merge base collects no candidates.
+	 */
 	ancestry_min_iter_init(&it, &res[0], &res[1]);
 	while (ancestry_min_iter_next(&it, &key, &min)) {
 		uint32_t slot, count;
@@ -2042,17 +2046,34 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 			reason = "reconstruct";
 			goto cleanup;
 		}
-		ALLOC_GROW(cand, ncand + 1, cand_alloc);
-		cand[ncand].chain = key;
-		cand[ncand].pos = min;
-		cand[ncand].count = count;
-		cand[ncand].dropped = 0;
-		ncand++;
+		if (!nshared++ || count > best_cand.count) {
+			best_cand.chain = key;
+			best_cand.pos = min;
+			best_cand.count = count;
+		}
 		shared += min;
 	}
 	if (it.a.bad || it.b.bad) {
 		reason = "reconstruct";
 		goto cleanup;
+	}
+	ncand = nshared ? 1 : 0;
+	if (best_cand.count != shared) {
+		/* Several merge bases: collect every candidate. */
+		CALLOC_ARRAY(cand, nshared);
+		ncand = 0;
+		ancestry_min_iter_init(&it, &res[0], &res[1]);
+		while (ncand < nshared &&
+		       ancestry_min_iter_next(&it, &key, &min)) {
+			uint32_t slot;
+			const struct commit_graph_ancestry *owner =
+				ancestry_chain_slot(store, key, min, &slot);
+
+			cand[ncand].chain = key;
+			cand[ncand].pos = min;
+			cand[ncand++].count =
+				ancestry_count_at_slot(owner, slot);
+		}
 	}
 
 	/*
@@ -2076,7 +2097,7 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 		commit_stack_push(&bases, base);
 		order[i]->dropped = 1;
 		if (order[i]->count == shared)
-			break;	/* it reaches every common ancestor */
+			break;	/* the only merge base */
 		if (ancestry_drop_reached(store, pos, cand, ncand)) {
 			reason = "reconstruct";
 			goto cleanup;
@@ -2095,7 +2116,8 @@ cleanup:
 		ancestry_declined(r, "merge-base", reason);
 	ancestry_vec_unref(res[0].vec);
 	ancestry_vec_unref(res[1].vec);
-	free(cand);
+	if (cand != &best_cand)
+		free(cand);
 	free(order);
 	commit_stack_clear(&bases);
 	return ret;
