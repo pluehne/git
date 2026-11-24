@@ -43,9 +43,6 @@ when a layer was written without a store or a store below it is
 rebuilt. The file is keyed to the checksum of that top layer, which is
 also in its name, so any rewrite of the layer orphans it.
 
-Git currently writes only files that cover every graph layer up to
-their own, with a base commit count of zero, and reads no others.
-
 All multi-byte numbers are in network byte order unless stated
 otherwise. The payload encodings below use "varint" for the variable
 width encoding of OFS_DELTA offsets in packfiles (see

@@ -426,10 +426,81 @@ test_expect_success 'reject a layer without commits' '
 		$(test_oid rawsz) )) 00000000 "malformed layer chunk" layer
 '
 
-test_expect_success PERL_TEST_HELPERS 'reject a store that builds on a store below it' '
-	corrupt_ancestry_setup &&
-	ancestry_shift_base 1 corrupt/.git &&
-	ancestry_rejected "builds on a store below it" base
+test_expect_success 'setup a chain of three stores' '
+	git init chain3 &&
+	(
+		cd chain3 &&
+		for i in 1 2 3
+		do
+			test_commit l$i &&
+			ancestry_write --split=no-merge || return 1
+		done &&
+		test_line_count = 3 .git/objects/info/commit-graphs/commit-graph-chain
+	)
+'
+
+# chain_rejected <message> <reason>
+#
+# The reader declines the chain in "fault" with <reason> in trace2 and
+# answers as the walk does (possibly from the layers below), and verify
+# reports <message>.
+chain_rejected () {
+	(
+		cd fault &&
+		git -c commitGraph.readAncestry=false \
+			merge-base --all l3 l2 >expect &&
+		GIT_TRACE2_EVENT="$PWD/chain.tr" git merge-base --all l3 l2 >actual &&
+		test_cmp expect actual &&
+		test_grep "\"key\":\"open-failed\",\"value\":\"$2\"" \
+			chain.tr &&
+		ancestry_verify_fails "$1"
+	)
+}
+
+# with_middle_as_tip <command>...
+#
+# Run <command> in "fault" while its chain ends at the middle layer, so that
+# the helpers for the tip store change the middle one.
+with_middle_as_tip () {
+	(
+		cd fault &&
+		chain=.git/objects/info/commit-graphs/commit-graph-chain &&
+		mv $chain chain.bak &&
+		head -n 2 chain.bak >$chain &&
+		"$@" &&
+		mv -f chain.bak $chain
+	)
+}
+
+test_expect_success 'reject a chain whose bottom store is missing' '
+	rm -rf fault && cp -R chain3 fault &&
+	rm fault/.git/objects/info/commit-graphs/graph-$(head -n 1 \
+		fault/.git/objects/info/commit-graphs/commit-graph-chain).ancestry &&
+	chain_rejected "missing for a lower commit-graph layer" missing-base
+'
+
+test_expect_success PERL_TEST_HELPERS 'reject a store built on another store below it' '
+	rm -rf fault && cp -R chain3 fault &&
+	(
+		cd fault &&
+		ancestry_corrupt ABAS $(( $(test_oid rawsz) + 3 )) ff
+	) &&
+	chain_rejected "built on a different store below it" cover-key
+'
+
+test_expect_success 'reject a chain with a gap between two stores' '
+	rm -rf fault && cp -R chain3 fault &&
+	with_middle_as_tip ancestry_shift_base 1 &&
+	chain_rejected "overlap or leave a gap" partition
+'
+
+test_expect_success 'reject a chain that does not reach its top' '
+	rm -rf fault && cp -R chain3 fault &&
+	(
+		cd fault &&
+		ancestry_shift_base 1
+	) &&
+	chain_rejected "does not cover the whole commit-graph" total
 '
 
 for chunk in LAYR WALK CHAN CNTS CPOS
@@ -515,6 +586,22 @@ test_expect_success PERL_TEST_HELPERS 'a merge-base candidate count out of range
 		done &&
 		ancestry_fixup_checksum &&
 		ancestry_two_modes --walk --kind=merge_base merge-base --all main other
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'verify --shallow checks only the tip layer' '
+	git init shallowverify &&
+	(
+		cd shallowverify &&
+		test_commit sv1 &&
+		test_commit sv2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry &&
+		test_commit sv3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry &&
+		base=$(head -n 1 $graphdir/commit-graph-chain) &&
+		corrupt_chunk_file $graphdir/graph-$base.ancestry CNTS 0 ff &&
+		ancestry_verify_fails "incorrect checksum" &&
+		git commit-graph verify --ancestry --shallow
 	)
 '
 
@@ -682,6 +769,27 @@ test_expect_success 'the default branch keeps its chain past a longer branch' '
 		chain=$1 &&
 		set -- $(ancestry_chain_entry $(ancestry_graph_pos t5)) &&
 		test "$1 $2" = "$chain 2"
+	)
+'
+
+test_expect_success 'an append keeps the chain of HEAD for HEAD' '
+	git init chain-head &&
+	(
+		cd chain-head &&
+		test_commit h1 &&
+		git branch -M main &&
+		ancestry_write --split=no-merge &&
+		git checkout -b side &&
+		test_commit h2 &&
+		git checkout main &&
+		ancestry_write --split=no-merge &&
+		test_commit h3 &&
+		ancestry_write --split=no-merge &&
+		# h2 arrives first, on a branch that HEAD does not reach, so
+		# the chain that h1 started is left for h3, the only commit of
+		# the top layer.
+		set -- $(ancestry_chain_get 0) &&
+		test "$1 $2" = "0 2"
 	)
 '
 
@@ -1416,20 +1524,16 @@ test_expect_success 'ancestry store over a multi-layer chain is correct' '
 	)
 '
 
-test_expect_success 'a top layer written later leaves the store below serving' '
+test_expect_success 'a top layer written without a store leaves the stores below serving' '
 	(
 		cd splitrepo &&
 		test_commit s4 &&
-		# The store of the layer below opens, so the write adds none.
-		git commit-graph write --reachable --split=no-merge --ancestry \
-			--no-progress 2>err &&
-		test_must_be_empty err &&
+		git commit-graph write --reachable --split=no-merge --no-ancestry \
+			--no-progress &&
 		test_line_count = 3 "$graphdir/commit-graph-chain" &&
-		ls $graphdir/*.ancestry >stores &&
-		test_line_count = 1 stores &&
 		top=$(tail -n 1 "$graphdir/commit-graph-chain") &&
 		test_path_is_missing "$graphdir/graph-$top.ancestry" &&
-		# It serves the commits it covers, and declines the others.
+		# They serve the commits they cover, and decline the others.
 		mb_check 1 s3 s2 &&
 		mb_check 0 s4 s3 &&
 		test_trace2_data ancestry merge-base uncovered <two-modes.tr &&
@@ -1443,36 +1547,16 @@ test_expect_success 'a top layer written later leaves the store below serving' '
 	)
 '
 
-test_expect_success 'verify checks the store below top layers without one' '
-	rm -rf splitcorrupt &&
-	cp -R splitrepo splitcorrupt &&
-	(
-		cd splitcorrupt &&
-		store=$(ls $graphdir/*.ancestry) &&
-		chmod u+w "$store" &&
-		printf "\000" >>"$store" &&
-		test_must_fail git commit-graph verify --ancestry 2>err &&
-		test_grep "malformed chunk table" err &&
-		# A store that does not open counts as none: the next write
-		# builds one over the whole chain.
-		ancestry_write_trace "$PWD/w.tr" --split=no-merge &&
-		test "$(ancestry_build_path "$PWD/w.tr")" = full &&
-		ancestry_exists &&
-		git commit-graph verify --ancestry 2>err &&
-		test_must_be_empty err &&
-		mb_check 1 s4 s3
-	)
-'
 
-test_expect_success 'a store that does not open is not passed over for one below' '
+test_expect_success 'a store that does not open is passed over for one below' '
 	rm -rf splitshadow &&
 	cp -R splitrepo splitshadow &&
 	(
 		cd splitshadow &&
 		top=$(tail -n 1 "$graphdir/commit-graph-chain") &&
 		printf "\000" >"$graphdir/graph-$top.ancestry" &&
-		# The store of the layer below would cover these.
-		mb_check 0 s3 s2 &&
+		# The store of the layer below serves the commits it covers.
+		mb_check 1 s3 s2 &&
 		test_grep "\"key\":\"open-failed\",\"value\":\"too-small\"" \
 			two-modes.tr &&
 		ancestry_verify_fails "is truncated"
@@ -1488,6 +1572,53 @@ test_expect_success 'rebuilding the ancestry store restores the fast path' '
 		git commit-graph verify --ancestry 2>err &&
 		test_must_be_empty err &&
 		mb_check 1 s4 s3
+	)
+'
+
+# A no-op "commit-graph write --split --ancestry" (nothing new to add) must
+# still regenerate an ancestry store that a prior write left stale.
+test_expect_success 'a no-op --split --ancestry rebuild refreshes a stale ancestry store' '
+	git init splitlag &&
+	(
+		cd splitlag &&
+		test_commit sl1 &&
+		test_commit sl2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_commit sl3 &&
+		# a split write with --no-ancestry invalidates the ancestry store
+		git commit-graph write --reachable --split=no-merge --no-ancestry \
+			--no-progress &&
+		git commit-graph verify --ancestry 2>err &&
+		test_grep "the ancestry store covers 2 of 3 commits" err &&
+		# a no-op split+ancestry rebuild (sl3 already graphed) must re-key it
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		git commit-graph verify --ancestry 2>err &&
+		test_must_be_empty err &&
+		mb_check 1 HEAD
+	)
+'
+
+test_expect_success 'verify checks the stores below top layers without one' '
+	git init verifybelow &&
+	(
+		cd verifybelow &&
+		test_commit vb1 &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
+		test_commit vb2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
+		test_commit vb3 &&
+		git commit-graph write --reachable --split=no-merge --no-ancestry \
+			--no-progress &&
+		git commit-graph verify --ancestry 2>err &&
+		test_grep "covers 2 of 3 commits" err &&
+		# a corrupt store below the top is still found
+		mid=$(sed -n 2p "$graphdir/commit-graph-chain") &&
+		chmod u+w "$graphdir/graph-$mid.ancestry" &&
+		printf "\000" >>"$graphdir/graph-$mid.ancestry" &&
+		test_must_fail git commit-graph verify --ancestry 2>err &&
+		test_grep "malformed chunk table" err
 	)
 '
 
@@ -1698,7 +1829,156 @@ test_expect_success 'a deep history serves merge bases across checkpoints' '
 	)
 '
 
-# --- staleness, healing, and expiry -------------------------------------------
+# --- incremental delta builds -------------------------------------------------
+#
+# On a split commit-graph whose base layers already have ancestry files, an
+# append builds the ancestry file of only the new top layer. The delta result
+# must reconstruct the same values as a full rebuild.
+
+test_expect_success 'an incremental append delta-builds the top layer' '
+	git init incr &&
+	(
+		cd incr &&
+		test_commit i1 &&
+		test_commit i2 &&
+		git branch -M main &&
+		# 1-layer chain: the first ancestry write is necessarily a full build.
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		# Append a layer that includes a two-parent merge.
+		test_commit i3 &&
+		git branch side &&
+		test_commit i4 &&
+		git checkout side &&
+		test_commit s1 &&
+		git checkout main &&
+		git merge --no-ff -m merge side &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		test_line_count = 2 "$graphdir/commit-graph-chain" &&
+		git commit-graph verify --ancestry &&
+		# every commit still resolves exactly via the fast path
+		mb_check 1 HEAD &&
+		mb_check 1 side &&
+		mb_check 1 i1
+	)
+'
+
+test_expect_success 'a delta-built ancestry store answers as a full rebuild does' '
+	(
+		cd incr &&
+		assert_delta_matches_full --split=no-merge
+	)
+'
+
+test_expect_success 'a delta build with checkpoints matches a full rebuild' '
+	git init incr-checkpoints &&
+	(
+		cd incr-checkpoints &&
+		git config commitGraph.ancestryCheckpointSpacing 2 &&
+		test_commit r1 &&
+		test_commit r2 &&
+		git branch -M main &&
+		ancestry_write --split=no-merge &&
+		test_commit r3 &&
+		git checkout -b side r1 &&
+		test_commit s1 &&
+		git checkout main &&
+		git merge --no-ff -m merge side &&
+		test_commit r4 &&
+		ancestry_write_trace "$PWD/w.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w.tr")" = delta &&
+		GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
+		assert_delta_matches_full --split=no-merge
+	)
+'
+
+test_expect_success 'an octopus merge in the delta is counted exactly' '
+	git init incr-octo &&
+	(
+		cd incr-octo &&
+		test_commit o1 &&
+		test_commit o2 &&
+		git branch -M main &&
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		# A three-parent (octopus) merge appended on top, whose parents
+		# fork from o2, is delta-built too.
+		tree=$(git rev-parse HEAD^{tree}) &&
+		p0=$(git rev-parse HEAD) &&
+		a=$(git commit-tree "$tree" -p "$p0" -m a) &&
+		b=$(git commit-tree "$tree" -p "$p0" -m b) &&
+		c=$(git commit-tree "$tree" -p "$p0" -m c) &&
+		octo=$(git commit-tree "$tree" -p "$a" -p "$b" -p "$c" -m octo) &&
+		git update-ref refs/heads/main "$octo" &&
+		git update-ref refs/heads/ba "$a" &&
+		git update-ref refs/heads/bb "$b" &&
+		git update-ref refs/heads/bc "$c" &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		git commit-graph verify --ancestry &&
+		assert_delta_matches_full --split=no-merge &&
+		mb_check 1 "$octo" &&
+		mb_check 1 HEAD
+	)
+'
+
+test_expect_success 'a missing base layer ancestry file falls back, then engages once fresh' '
+	git init incr-base &&
+	(
+		cd incr-base &&
+		test_commit m1 &&
+		test_commit m2 &&
+		git branch -M main &&
+		# Base layer written WITHOUT --ancestry: no base layer ancestry file exists.
+		git commit-graph write --reachable --split=no-merge --no-progress &&
+		test_commit m3 &&
+		test_commit m4 &&
+		# Append WITH --ancestry: the base file is missing, so a full rebuild.
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		git commit-graph verify --ancestry &&
+		# The store is now fresh, so the next append delta-builds.
+		test_commit m5 &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD
+	)
+'
+
+test_expect_success 'a deep chain delta-builds each append and serves across layers' '
+	git init incr-deep &&
+	(
+		cd incr-deep &&
+		test_commit d1 &&
+		test_commit d2 &&
+		git branch -M main &&
+		ancestry_write_trace "$PWD/w0.tr" --split=no-merge &&
+		: >paths &&
+		for k in 1 2 3
+		do
+			test_commit "layer$k-a" &&
+			git branch "br$k" &&
+			test_commit "layer$k-main" &&
+			git checkout "br$k" &&
+			test_commit "layer$k-side" &&
+			git checkout main &&
+			git merge --no-ff -m "merge$k" "br$k" &&
+			ancestry_write_trace "$PWD/w$k.tr" --split=no-merge &&
+			ancestry_build_path "$PWD/w$k.tr" >>paths || exit 1
+		done &&
+		test_line_count = 3 paths &&
+		test_grep ! -v delta paths &&
+		test_line_count = 4 "$graphdir/commit-graph-chain" &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD &&
+		mb_check 1 d1 &&
+		mb_check 1 br1 &&
+		mb_check 1 br2 &&
+		mb_check 1 br3
+	)
+'
 
 # Every store annotates a layer of the chain, and the top layer has one.
 ancestry_stores_in_chain () {
@@ -1708,6 +1988,44 @@ ancestry_stores_in_chain () {
 	test_must_be_empty orphans &&
 	test_grep "^$(tail -n 1 "$graphdir/commit-graph-chain")\$" stores
 }
+
+test_expect_success 'merging graph layers rebuilds the merged span only' '
+	git init layer-merge &&
+	(
+		cd layer-merge &&
+		test_commit_bulk --id=base 8 &&
+		git branch -M main &&
+		ancestry_write --split &&
+		test_commit one &&
+		ancestry_write --split &&
+		test_line_count = 2 $graphdir/commit-graph-chain &&
+		old=$(tail -n 1 $graphdir/commit-graph-chain) &&
+		# The two new commits are at least half the top layer, so the
+		# write merges them with it, but not with the base layer.
+		git checkout -b side &&
+		test_commit side &&
+		git checkout main &&
+		git merge --no-ff -m merge side &&
+		ancestry_write_trace "$PWD/w1.tr" --split &&
+		test_line_count = 2 $graphdir/commit-graph-chain &&
+		test_path_is_missing $graphdir/graph-$old.ancestry &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = delta &&
+		ancestry_stores_in_chain &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD &&
+		mb_check 1 side &&
+		# Now every layer merges into one, with no store below it.
+		test_commit_bulk --id=more 5 &&
+		ancestry_write_trace "$PWD/w2.tr" --split &&
+		test_line_count = 1 $graphdir/commit-graph-chain &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = full &&
+		ancestry_stores_in_chain &&
+		test_line_count = 1 stores &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD &&
+		mb_check 1 side
+	)
+'
 
 test_expect_success '--split=replace rebuilds the store and expires the old ones' '
 	git init split-replace &&
@@ -1728,6 +2046,360 @@ test_expect_success '--split=replace rebuilds the store and expires the old ones
 		mb_check 1 HEAD
 	)
 '
+
+test_expect_success 'a merged-away layer keeps its store until its graph expires' '
+	git init expire-merged &&
+	(
+		cd expire-merged &&
+		test_commit_bulk --id=base 8 &&
+		ancestry_write --split &&
+		test_commit one &&
+		ancestry_write --split &&
+		old=$(tail -n 1 $graphdir/commit-graph-chain) &&
+		test_commit two &&
+		test_commit three &&
+		ancestry_write --split --expire-time="2019-01-01 12:00 -05:00" &&
+		test_grep ! $old $graphdir/commit-graph-chain &&
+		test_path_is_file $graphdir/graph-$old.graph &&
+		test_path_is_file $graphdir/graph-$old.ancestry &&
+		git commit-graph verify --ancestry &&
+		mb_check 1 HEAD &&
+		test_commit four &&
+		ancestry_write --split &&
+		test_path_is_missing $graphdir/graph-$old.graph &&
+		test_path_is_missing $graphdir/graph-$old.ancestry &&
+		mb_check 1 HEAD
+	)
+'
+
+test_expect_success 'a delta with several merges (incl. criss-cross) matches a full rebuild' '
+	git init incr-cross &&
+	(
+		cd incr-cross &&
+		test_commit a1 &&
+		test_commit a2 &&
+		test_commit a3 &&
+		git branch -M main &&
+		# base layer with an ancestry file so the append can delta-build
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		# two branches off a3, then two independent merges of the same pair
+		# (each with the single shared base a3) ...
+		git checkout -b left main &&
+		test_commit l1 &&
+		git checkout -b right main &&
+		test_commit r1 &&
+		git checkout -b ml left &&
+		git merge --no-ff -m ml right &&
+		git checkout -b mr right &&
+		git merge --no-ff -m mr left &&
+		# ... and a criss-cross merge whose two parents (ml, mr) have TWO
+		# incomparable merge bases {l1, r1}, exercising inclusion-exclusion.
+		git checkout -b mm ml &&
+		git merge --no-ff -m mm mr &&
+		# plus a deeper simple merge whose base a1 is several commits down.
+		git checkout -b feat a1 &&
+		test_commit f1 &&
+		git checkout main &&
+		git merge --no-ff -m mainfeat feat &&
+		# all of the above land in one new top layer, which one delta
+		# build covers.
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		git commit-graph verify --ancestry &&
+		assert_delta_matches_full --split=no-merge &&
+		# exact answers across the criss-cross and the deep merge
+		mb_check 1 mm &&
+		mb_check 1 mr &&
+		mb_check 1 ml &&
+		mb_check 1 main
+	)
+'
+
+test_expect_success 'a write that adds no commits rebuilds a missing store' '
+	git init incr-nothing &&
+	(
+		cd incr-nothing &&
+		test_commit n1 &&
+		test_commit n2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry &&
+		test_commit n3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry &&
+		rm -f "$(ancestry_file)" &&
+		git commit-graph write --stdin-commits --split=no-merge \
+			--ancestry --no-progress </dev/null &&
+		ancestry_exists &&
+		mb_check 1 HEAD
+	)
+'
+
+test_expect_success 'a delta merge of a base branch past a checkpoint counts exactly' '
+	for spacing in 2 3 4 5
+	do
+		rm -rf incr-cp &&
+		git init incr-cp &&
+		(
+			cd incr-cp &&
+			git config commitGraph.ancestryCheckpointSpacing $spacing &&
+			test_commit a1 &&
+			git branch -M main &&
+			git checkout -q -b y a1 &&
+			test_commit y1 &&
+			test_commit y2 &&
+			git checkout -q -b side a1 &&
+			test_commit s1 &&
+			git merge -q --no-ff -m s2 y &&
+			for i in 3 4 5 6 7 8
+			do
+				test_commit s$i || return 1
+			done &&
+			git checkout -q main &&
+			for i in 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+			do
+				test_commit a$i || return 1
+			done &&
+			ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+			# the merge folds side, a covered branch whose walk
+			# passes commits above a checkpoint on its chain
+			git merge -q --no-ff -m m side &&
+			ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+			test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+			GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
+			mb_check 1 HEAD
+		) || return 1
+	done
+'
+
+test_expect_success 'a delta merge of a new branch on a base merge counts exactly' '
+	git init incr-newside &&
+	(
+		cd incr-newside &&
+		test_commit a1 &&
+		git branch -M main &&
+		git checkout -b s a1 &&
+		test_commit s1 &&
+		git checkout -b t a1 &&
+		test_commit t1 &&
+		git checkout s &&
+		git merge --no-ff -m b t &&
+		git checkout main &&
+		for i in 2 3 4 5 6 7 8
+		do
+			test_commit a$i || return 1
+		done &&
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		# The new merge folds a new branch that continues the chain of
+		# the base merge b, whose other parent t1 main does not reach.
+		git checkout s &&
+		test_commit x1 &&
+		test_commit x2 &&
+		git checkout main &&
+		test_commit m1 &&
+		git merge --no-ff -m mm s &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		assert_delta_matches_full --split=no-merge &&
+		mb_check 1 main
+	)
+'
+
+test_expect_success 'a delta merge of a long-lived base branch counts exactly' '
+	git init incr-oldbase &&
+	(
+		cd incr-oldbase &&
+		# A long mainline and a side branch forked early, both in the
+		# base layer; only the merge lands in the delta. Its merge base
+		# b1 is deep in the base, so folding feat into the merge must not
+		# count the ancestors of b1 twice.
+		test_commit b0 &&
+		test_commit b1 &&
+		for i in 2 3 4 5 6 7 8 9
+		do
+			test_commit "b$i" || exit 1
+		done &&
+		git branch -M main &&
+		git checkout -b feat b1 &&
+		test_commit f0 &&
+		test_commit f1 &&
+		test_commit f2 &&
+		git checkout main &&
+		# base layer: full build over every commit written so far
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		# merge the long-diverged branch; its merge base b1 is deep in the base
+		git merge --no-ff -m mergefeat feat &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		git commit-graph verify --ancestry &&
+		assert_delta_matches_full --split=no-merge &&
+		# exact answers across the merge and the deep, ref-pinned merge base
+		mb_check 1 main &&
+		mb_check 1 b1 &&
+		mb_check 1 feat
+	)
+'
+
+test_expect_success 'an octopus with distinct parent merge bases counts exactly' '
+	git init incr-octo-deep &&
+	(
+		cd incr-octo-deep &&
+		test_commit d0 &&
+		test_commit d1 &&
+		test_commit d2 &&
+		test_commit d3 &&
+		git branch -M main &&
+		# side branches forked from DIFFERENT mainline points, so the octopus
+		# parents have distinct pairwise merge bases (d1, d2). This exercises
+		# the incremental union across parents (mbset does not collapse to a
+		# single base), not just the shared-base fast path.
+		git checkout -b ba d1 && test_commit a1 && test_commit a2 &&
+		git checkout -b bb d2 && test_commit b1 && test_commit b2 &&
+		git checkout -b bc d3 && test_commit c1 &&
+		git checkout main &&
+		# base layer full build with every branch present
+		ancestry_write_trace "$PWD/w1.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w1.tr")" = full &&
+		# append the octopus in a new layer -> delta build resolves it
+		tree=$(git rev-parse main^{tree}) &&
+		octo=$(git commit-tree "$tree" -p main -p ba -p bb -p bc -m octo) &&
+		git update-ref refs/heads/main "$octo" &&
+		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
+		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
+		git commit-graph verify --ancestry &&
+		assert_delta_matches_full --split=no-merge &&
+		mb_check 1 "$octo" &&
+		mb_check 1 ba &&
+		mb_check 1 bb
+	)
+'
+
+test_expect_success 'layers keep their own checkpoint spacing across a chain' '
+	git init mixedk &&
+	(
+		cd mixedk &&
+		test_commit m1 &&
+		test_commit m2 &&
+		test_commit m3 &&
+		git branch -M main &&
+		git config commitGraph.ancestryCheckpointSpacing 1 &&
+		git commit-graph write --reachable --split=no-merge \
+			--ancestry --no-progress &&
+		# append under a different spacing: K is a per-layer header
+		# field, and reconstruction bounds replay by the K of the
+		# owning layer
+		git config commitGraph.ancestryCheckpointSpacing 4 &&
+		git checkout -b mkside m1 &&
+		test_commit mk1 &&
+		git checkout main &&
+		git merge --no-ff -m merge mkside &&
+		test_commit m4 &&
+		test_commit m5 &&
+		test_commit m6 &&
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge \
+				--ancestry --no-progress &&
+		test "$(ancestry_build_path "$PWD/w.json")" = delta &&
+		base_graph=$(head -n 1 "$graphdir/commit-graph-chain") &&
+		tip_graph=$(tail -n 1 "$graphdir/commit-graph-chain") &&
+		test "$(ancestry_layer_field 8 4 "" "$graphdir/graph-$base_graph.ancestry")" = 1 &&
+		test "$(ancestry_layer_field 8 4 "" "$graphdir/graph-$tip_graph.ancestry")" = 4 &&
+		GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
+		mb_check 1 HEAD &&
+		assert_delta_matches_full --split=no-merge
+	)
+'
+
+test_expect_success 'setup a delta layer over a base store' '
+	git init swapped-base &&
+	(
+		cd swapped-base &&
+		test_commit v1 &&
+		test_commit v2 &&
+		test_commit v3 &&
+		git branch -M main &&
+		# keep a second, equally valid store of the base layer
+		git config commitGraph.ancestryCheckpointSpacing 3 &&
+		ancestry_write --split=no-merge &&
+		cp "$(ancestry_file)" ../other-cover.ancestry &&
+		rm -f "$(ancestry_file)" &&
+		git config commitGraph.ancestryCheckpointSpacing 2 &&
+		ancestry_write --split=no-merge &&
+		ancestry_file >../base-store &&
+		test_commit v4 &&
+		ancestry_write_trace "$PWD/w.tr" --split=no-merge &&
+		test "$(ancestry_build_path w.tr)" = delta &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success 'a delta layer is rejected over a replaced base store' '
+	(
+		cd swapped-base &&
+		cp ../other-cover.ancestry swap.tmp &&
+		mv -f swap.tmp "$(cat ../base-store)" &&
+		# The store below still serves its own layer; main is above it.
+		mb_each --walk main refs/ &&
+		test_grep "\"key\":\"open-failed\",\"value\":\"cover-key\"" \
+			mb-each.tr &&
+		mb_check 1 v3 v2
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'a delta checkpoint may delta against a checkpoint in a file below' '
+	git init crossdelta &&
+	(
+		cd crossdelta &&
+		git config commitGraph.ancestryCheckpointSpacing 4 &&
+		dag_commit refs/xd/m0 &&
+		dag_commit refs/xd/s1 refs/xd/m0 &&
+		dag_commit refs/xd/s2 refs/xd/s1 &&
+		dag_commit refs/xd/m1 refs/xd/m0 refs/xd/s2 &&
+		for i in $(test_seq 2 12)
+		do
+			dag_commit refs/xd/m$i refs/xd/m$((i - 1)) || return 1
+		done &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
+		for i in $(test_seq 13 24)
+		do
+			dag_commit refs/xd/m$i refs/xd/m$((i - 1)) || return 1
+		done &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
+		lower=$graphdir/graph-$(head -n 1 $graphdir/commit-graph-chain).ancestry &&
+
+		# the first delta checkpoint of the top file deltas against a
+		# checkpoint of its own
+		set -- $(ancestry_chunk DCKD) &&
+		pred_off=$(( $1 + 4 )) &&
+		base=$(ancestry_layer_field 4 4) &&
+		test $(ancestry_be $pred_off 4) -ge $base &&
+
+		# the linear history above the merge changes only the main
+		# chain, so the record deltas against any checkpoint on it
+		# below; the walk visits the main chain first, so the lowest
+		# checkpoint walk index of the file below is on it
+		q=$(ancestry_be $(ancestry_chunk_offset FCKI "" "$lower") 4 "" "$lower") &&
+		if test $(ancestry_chunk_size DCKI "" "$lower") -gt 0
+		then
+			d=$(ancestry_be $(ancestry_chunk_offset DCKI "" "$lower") 4 "" "$lower") &&
+			if test $d -lt $q
+			then
+				q=$d
+			fi
+		fi &&
+		test $q -lt $base &&
+		chmod u+w "$(ancestry_file)" &&
+		ancestry_mutate $pred_off $(printf "%08x" $q) &&
+		ancestry_fixup_checksum &&
+
+		git commit-graph verify --ancestry &&
+		mb_each --served refs/xd/s2 "refs/xd/m*" &&
+		test_grep ! "\"declined\":[1-9]" mb-each.tr
+	)
+'
+
+# --- staleness, healing, and expiry -------------------------------------------
 
 test_expect_success 'a missing ancestry store is not "fresh": the next write rebuilds it' '
 	git init missing-store &&
@@ -1809,7 +2481,40 @@ test_expect_success 'expiry keeps the store of an unchanged monolithic graph' '
 	)
 '
 
-test_expect_success 'a write over a store below adds none for the top layer' '
+test_expect_success 'a write heals a mid-chain hole with one bounded span' '
+	git init mid-chain-hole &&
+	(
+		cd mid-chain-hole &&
+		test_commit m1 &&
+		test_commit m2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_commit m3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_commit m4 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_line_count = 3 $graphdir/commit-graph-chain &&
+		# Delete the ancestry file of the middle layer: every layer above
+		# the hole stops assembling.
+		mid=$(sed -n 2p $graphdir/commit-graph-chain) &&
+		rm -f "$graphdir/graph-$mid.ancestry" &&
+		test_commit m5 &&
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge \
+				--ancestry --no-progress &&
+		# healed by ONE delta span from the deepest intact boundary
+		test "$(ancestry_build_path w.json)" = delta &&
+		git commit-graph verify --ancestry &&
+		ancestry_values >healed.vals &&
+		# ... and the healed store serves the same values as a
+		# from-scratch rebuild
+		rm -f $graphdir/graph-*.ancestry &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		ancestry_values >full.vals &&
+		test_cmp full.vals healed.vals
+	)
+'
+
+test_expect_success 'a missing tip layer ancestry store leaves the base serving' '
 	git init tip-hole &&
 	(
 		cd tip-hole &&
@@ -1817,12 +2522,12 @@ test_expect_success 'a write over a store below adds none for the top layer' '
 		test_commit p2 &&
 		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
 		test_commit p3 &&
-		ancestry_write_trace "$PWD/w.tr" --split=no-merge &&
-		test "$(ancestry_build_path "$PWD/w.tr")" = none &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		# Delete only the ancestry file of the tip layer: the base still
+		# covers [0, B) and readers must keep serving it, declining
+		# only queries above the boundary.
 		tip=$(tail -n 1 $graphdir/commit-graph-chain) &&
-		test_path_is_missing "$graphdir/graph-$tip.ancestry" &&
-		# The base covers [0, B) and keeps serving it, declining only
-		# queries above the boundary.
+		rm -f "$graphdir/graph-$tip.ancestry" &&
 		mb_check 1 p2 p1 &&
 		mb_check 0 p3 p1
 	)
@@ -2043,13 +2748,13 @@ test_expect_success 'verify --object-dir checks parents in the graph it verifies
 	(
 		cd od-net &&
 		test_commit_bulk --id=n1 5 &&
-		git commit-graph write --reachable --split=no-merge \
-			--no-ancestry --no-progress &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
 		test_commit_bulk --id=n2 3 &&
 		git commit-graph write --reachable --split=no-merge \
 			--no-ancestry --no-progress &&
 		test_commit_bulk --id=n3 2 &&
-		# This store spans the three graph layers.
+		# This store spans the two top graph layers.
 		git commit-graph write --reachable --split=no-merge --ancestry \
 			--no-progress &&
 		test_line_count = 3 $graphdir/commit-graph-chain
@@ -2102,6 +2807,33 @@ test_expect_success 'a fork writes no store for its alternate'"'"'s layers' '
 		GIT_TRACE2_EVENT="$PWD/m2.tr" \
 			git maintenance run --auto --task=commit-graph &&
 		test_grep "\"git\",\"commit-graph\",\"write\"" m2.tr
+	)
+'
+
+test_expect_success 'boundary discovery delta-builds over an alternate base store' '
+	git init shared3 &&
+	(
+		cd shared3 &&
+		test_commit c1 &&
+		test_commit c2 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress
+	) &&
+	git init fork3 &&
+	echo "$PWD/shared3/.git/objects" >fork3/.git/objects/info/alternates &&
+	main_oid=$(git -C shared3 rev-parse HEAD) &&
+	git -C fork3 update-ref refs/heads/main "$main_oid" &&
+	(
+		cd fork3 &&
+		git checkout -q main &&
+		test_commit c3 &&
+		# the local split append must FIND the alternate base store and
+		# extend it, not full-rebuild a duplicate of shared history
+		GIT_TRACE2_EVENT="$PWD/alt3.tr" git -c commitGraph.writeAncestry=true \
+			commit-graph write --reachable --split=no-merge --no-progress &&
+		test "$(ancestry_build_path alt3.tr)" = delta &&
+		git commit-graph verify --ancestry &&
+		# the READ must assemble the cross-source chain, not fall back
+		mb_check 1 main
 	)
 '
 

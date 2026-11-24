@@ -2,17 +2,18 @@
 #define COMMIT_GRAPH_ANCESTRY_INTERNAL_H
 
 #include "hash.h"
+#include "khash.h"
 
 struct commit;
 struct commit_graph;
 struct repository;
 
 /*
- * The commit-graph ancestry store, a file that covers the commits of one
- * commit-graph layer and of all layers below it, keyed to that layer
- * (info/commit-graphs/graph-<layer-oid>.ancestry), answers ancestry queries
- * without walking history. It holds each commit's ancestor count, a
- * narrow chain cover of the commits, and periodic ancestry vectors
+ * The commit-graph ancestry store, a chain of files that each cover the
+ * commits of one or more commit-graph layers above the files below, keyed to
+ * the top one (info/commit-graphs/graph-<layer-oid>.ancestry), answers
+ * ancestry queries without walking history. It holds each commit's ancestor
+ * count, a narrow chain cover of the commits, and periodic ancestry vectors
  * ("checkpoints") with per-merge deltas, from which |anc(a) & anc(b)| follows
  * by summing per-chain minima. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
@@ -193,6 +194,17 @@ struct anchored_vec {
 	uint32_t anchor_chain, anchor_pos;	/* the anchor's commit */
 };
 
+/* A covered commit's vector as a shared anchor and the entries above it. */
+struct ancestry_base_vector {
+	struct ancestry_vec *anchor, *patch;
+	uint32_t anchor_chain, anchor_pos;
+};
+
+#define ancestry_u32_hash(k) ((khint_t)(k))
+#define ancestry_u32_equal(a, b) ((a) == (b))
+KHASH_INIT(base_vectors, uint32_t, struct ancestry_base_vector, 1,
+	   ancestry_u32_hash, ancestry_u32_equal)
+
 static inline uint32_t anchored_get(const struct anchored_vec *v, uint32_t k)
 {
 	uint32_t val = v->patch ? ancestry_vec_get(v->patch, k) : 0;
@@ -210,18 +222,20 @@ static inline uint32_t anchored_get(const struct anchored_vec *v, uint32_t k)
 struct commit_graph_ancestry {
 	void *map;			/* mmap base, or NULL */
 	size_t map_size;
-	const unsigned char *walk;	/* walk index per position */
-	/* packed chain entries in walk order */
+	const unsigned char *walk;	/* global walk index per position */
+	/* packed chain entries in the layer's walk order */
 	const unsigned char *chain;
-	/* (walk index, walk parent's walk index) per path end */
+	/* global (walk index, walk parent's walk index) per path end */
 	const unsigned char *jumps;
 	uint32_t num_jumps;
 	unsigned pos_bits;		/* bits per position or count */
 	unsigned chain_bits;		/* bits per CHAIN entry */
 	unsigned chain_pos_bits;	/* bits of a chain position */
 	const unsigned char *count;	/* ancestor count per slot */
+	/* (chain ID, first position, end) per extended chain */
+	const unsigned char *extended_chains;
 	const unsigned char *created_chains;	/* end per created chain */
-	const unsigned char *chain_positions;	/* positions per slot */
+	const unsigned char *chain_positions;	/* global positions per slot */
 	/* (walk index, end offset) per entry, then the entries' data */
 	const unsigned char *full_index, *full_data;
 	size_t full_data_size;
@@ -232,14 +246,50 @@ struct commit_graph_ancestry {
 	const unsigned char *merge_delta_index;
 	const unsigned char *merge_delta_data;
 	size_t merge_delta_data_size;
-	/* the commits of its graph layer and of all layers below */
-	uint32_t num_commits;
+	uint32_t num_commits;		/* this file's own commit count */
+	uint32_t base_num_commits;	/* commits in all files below */
 	uint32_t num_checkpoints;	/* FULL and DELTA */
 	uint32_t num_merge_deltas;
+	uint32_t num_extended_chains;
 	uint32_t num_created_chains;
+	uint32_t base_chains;		/* chains created in all files below */
+	struct object_id base_layer_oid;	/* the layer below */
+	/*
+	 * The checksum of the base layer's store: one graph layer can carry
+	 * different chain covers, so layers chain by content.
+	 */
+	struct object_id base_store_checksum;
+	struct object_id checksum;		/* this file's trailer */
+	/* next store down, or NULL at the base layer */
+	struct commit_graph_ancestry *base_store;
 	uint64_t max_pairs;		/* pairs a walk gathers at most */
 	unsigned failed:1;
 };
+
+/*
+ * Cache of reconstructed vectors by walk index. A walk can stop at a cached
+ * commit, as its vector holds the rest.
+ */
+struct ancestry_cache {
+	struct ancestry_vec **slot;	/* owned vector per walk index */
+	uint32_t size;			/* number of slots */
+	uint32_t *cached;		/* cached walk indexes */
+	size_t nr, alloc;
+};
+
+/* Total commits covered by an ancestry chain (the top store's upper bound). */
+static inline uint32_t ancestry_total(const struct commit_graph_ancestry *top)
+{
+	return top->base_num_commits + top->num_commits;
+}
+
+/* EXTENDED entry `i`: chain ID, first chain position, and end slot. */
+static inline const unsigned char *ancestry_extended(
+	const struct commit_graph_ancestry *store, uint32_t i)
+{
+	return store->extended_chains +
+	       st_mult(GRAPH_ANCESTRY_EXTENDED_WIDTH, i);
+}
 
 /* The end slot of CREATED entry `i`. */
 static inline uint32_t ancestry_created_end(
@@ -257,22 +307,27 @@ struct ancestry_pair {
 /* Why a walk stopped, see ancestry_gather(). */
 enum ancestry_stop {
 	ANCESTRY_STOP_ROOT,		/* after a root */
+	ANCESTRY_STOP_REACHED,		/* at a commit that the bound reaches */
+	ANCESTRY_STOP_CACHED,		/* at a vector in the cache */
+	ANCESTRY_STOP_BASE_VECTOR,	/* at a reconstructed base vector */
 	ANCESTRY_STOP_CHECKPOINT,	/* at a checkpoint */
 };
 
 struct ancestry_gather {
 	struct ancestry_pair *pairs;
 	size_t nr, alloc;
+	uint32_t at;	/* walk index of the commit the walk stopped at */
 	/* the FULL checkpoint that a checkpoint stop resolves to */
 	const unsigned char *root, *root_end;
+	uint32_t root_w;
 };
 
 /*
- * Why an ancestry file did not open, which readers trace as "open-failed"
- * and verify reports.
+ * Why an ancestry file or a chain of them did not open, which readers trace
+ * as "open-failed" and verify reports.
  */
 enum ancestry_open_reason {
-	ANCESTRY_OPEN_NONE = 0,	/* opened, or no layer has a file */
+	ANCESTRY_OPEN_NONE = 0,	/* opened, or the tip file is missing */
 	ANCESTRY_OPEN_CANNOT_OPEN,
 	ANCESTRY_OPEN_TOO_SMALL,
 	ANCESTRY_OPEN_SIGNATURE,
@@ -286,25 +341,50 @@ enum ancestry_open_reason {
 	ANCESTRY_OPEN_BASE,
 	ANCESTRY_OPEN_CHUNK_SIZE,
 	ANCESTRY_OPEN_PATH_END,
+	ANCESTRY_OPEN_MISSING_BASE,
+	ANCESTRY_OPEN_PARTITION,
+	ANCESTRY_OPEN_COVER_KEY,
+	ANCESTRY_OPEN_TOTAL,
 };
 
 /* The name that trace2 shows for `reason`. */
 const char *ancestry_open_reason_name(enum ancestry_open_reason reason);
 
-/*
- * Open the ancestry store of g: the file of the topmost layer that has one,
- * which covers that layer and all layers below it. Sets *layer, if given, to
- * that layer. Returns NULL when no layer has a file, or when the file does
- * not open, and then sets *reason, if given, to why (ANCESTRY_OPEN_NONE for
- * the former).
- */
-struct commit_graph_ancestry *open_commit_graph_ancestry(
+struct commit_graph_ancestry *open_deepest_ancestry_chain(
 	struct repository *r, struct commit_graph *g,
-	struct commit_graph **layer, enum ancestry_open_reason *reason);
+	uint32_t *end_out, struct object_id *oid_out);
 struct ancestry_vec *ancestry_vec_dup(const struct ancestry_vec *src);
 void ancestry_vec_max_into(struct ancestry_vec *dst,
 			   const struct ancestry_vec *src,
 			   struct ancestry_vec *merge_delta,
 			   uint64_t *sum);
+void ancestry_cache_init(struct ancestry_cache *c, uint32_t size);
+struct ancestry_vec *ancestry_cache_get(struct ancestry_cache *c,
+					uint32_t walk);
+void ancestry_cache_put(struct ancestry_cache *c, uint32_t walk,
+			struct ancestry_vec *v);
+void ancestry_cache_release(struct ancestry_cache *c);
+uint32_t ancestry_walk_of(const struct commit_graph_ancestry *top,
+			  uint32_t pos);
+const struct commit_graph_ancestry *ancestry_walk_entry(
+	const struct commit_graph_ancestry *top, uint32_t w,
+	uint32_t *chain, uint32_t *cpos, uint32_t *flags);
+void ancestry_chain_at(const struct commit_graph_ancestry *top,
+		       uint32_t pos, uint32_t *chain, uint32_t *cpos);
+uint32_t ancestry_count_at(const struct commit_graph_ancestry *top,
+			   uint32_t pos);
+struct commit_graph_ancestry *open_commit_graph_ancestry_chain(
+	struct repository *r, const struct object_id *tip_oid,
+	uint32_t expected_total, enum ancestry_open_reason *reason_out);
+struct ancestry_vec *
+ancestry_store_load(const unsigned char *p, const unsigned char *end,
+		    const struct ancestry_vec *delta);
+struct ancestry_vec *
+ancestry_vec_coalesce_pairs(struct ancestry_pair *pairs, size_t npairs);
+int ancestry_gather(const struct commit_graph_ancestry *store,
+		    uint32_t w, struct ancestry_cache *cache,
+		    kh_base_vectors_t *base_vectors,
+		    const struct anchored_vec *bound,
+		    struct ancestry_gather *g);
 
 #endif

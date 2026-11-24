@@ -14,7 +14,8 @@ ancestry_write () {
 # ancestry_write_trace <trace2-out> [git-args...]
 #
 # Like ancestry_write, but records trace2 events to <trace2-out> so the caller
-# can assert (via ancestry_build_path) whether the write built a store.
+# can assert (via ancestry_build_path) whether the incremental delta build or
+# the full rebuild produced the ancestry store.
 ancestry_write_trace () {
 	_tr=$1 &&
 	shift &&
@@ -22,11 +23,14 @@ ancestry_write_trace () {
 		git commit-graph write --reachable --ancestry --no-progress "$@"
 }
 
-# ancestry_build_path <trace2-event-file>  -> echoes "full" or "none"
+# ancestry_build_path <trace2-event-file>  -> echoes "delta", "full", or "none"
 #
-# Report whether a build wrote the ancestry store, from the trace2 marker.
+# Report which build path wrote the ancestry store, from the trace2 marker.
 ancestry_build_path () {
-	if grep -q '"key":"full-build"' "$1"
+	if grep -q '"key":"delta-build"' "$1"
+	then
+		echo delta
+	elif grep -q '"key":"full-build"' "$1"
 	then
 		echo full
 	else
@@ -34,7 +38,43 @@ ancestry_build_path () {
 	fi
 }
 
-# --- ancestry store (graph-<layer-oid>.ancestry, "CGAN") ---------------------
+# ancestry_values  -> emit "<oid> <oid> <merge bases>" for every pair of refs
+# via the fast path. Delta-built stores are not byte-identical to full
+# rebuilds, so compare their answers instead.
+ancestry_values () {
+	git for-each-ref --format='%(objectname)' >values.refs &&
+	for _a in $(cat values.refs)
+	do
+		for _b in $(cat values.refs)
+		do
+			_bases=$(git merge-base --all $_a $_b | sort) &&
+			echo $_a $_b $_bases || return 1
+		done || return 1
+	done
+}
+
+# assert_delta_matches_full [write-args...]
+#
+# The store in the current repo was just delta-built; require that it
+# verifies down to every reconstructed vector, that it answers as a forced
+# full rebuild of the same graph does, and that both serve the merge bases
+# of the first ref and every ref as the walk computes them.
+assert_delta_matches_full () {
+	rm -f "$PWD/adf.tr" &&
+	GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 \
+		git commit-graph verify --ancestry &&
+	ancestry_values >delta.vals &&
+	_base=$(head -n 1 values.refs) &&
+	mb_each --served "$_base" refs/ &&
+	rm -f .git/objects/info/commit-graphs/*.ancestry &&
+	ancestry_write_trace "$PWD/adf.tr" "$@" &&
+	test "$(ancestry_build_path "$PWD/adf.tr")" = full &&
+	ancestry_values >full.vals &&
+	test_cmp delta.vals full.vals &&
+	mb_each --served "$_base" refs/
+}
+
+# --- ancestry store (per-layer graph-<oid>.ancestry, "CGAN") -----------------
 
 # ancestry_graph_hash [objdir]  -> the checksum of the tip graph layer
 ancestry_graph_hash () {
@@ -199,7 +239,7 @@ ancestry_graph_pos () {
 
 # ancestry_walk_index <pos> [objdir]  -> echoes the walk index of <pos>
 #
-# Full builds write stores with base_num_commits 0, so local and global
+# Single-layer test stores have base_num_commits 0, so local and global
 # positions agree.
 ancestry_walk_index () {
 	ancestry_widths "$2" &&
@@ -488,9 +528,8 @@ ancestry_corrupt () {
 
 # ancestry_shift_base <delta> [objdir]
 #
-# Move the store <delta> commits up, as if it were built on a store below it:
-# raise its base commit count and the end of its last walk, so that only the
-# base commit count tells.
+# Move the tip store <delta> commits up the chain: raise its base commit count
+# and the end of its last walk, so that only chain assembly can tell.
 ancestry_shift_base () {
 	ancestry_widths "$2" &&
 	_num=$(ancestry_layer_field 0 4 "$2") &&

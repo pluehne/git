@@ -72,4 +72,4 @@ commitGraph.writeAncestry::
 	cannot be built does not fail the commit-graph write, and a missing
 	or stale store makes `git maintenance run --auto` consider the
 	commit-graph task due. Defaults to false; writes still keep building
-	stores where needed once a layer of the commit-graph has one.
+	stores once a layer of the commit-graph has one.
