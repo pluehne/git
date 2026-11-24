@@ -70,6 +70,7 @@ commitGraph.writeAncestry::
 	`git maintenance`, also writes the commit-graph ancestry store, as
 	`--ancestry` does (see linkgit:git-commit-graph[1]). A store that
 	cannot be built does not fail the commit-graph write, and a missing
-	or stale store makes `git maintenance run --auto` consider the
-	commit-graph task due. Defaults to false; writes still keep building
+	or stale store, also that of a layer written without one, makes
+	`git maintenance run --auto` consider the commit-graph task due.
+	Defaults to false; writes still keep building
 	stores once a layer of the commit-graph has one.

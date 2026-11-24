@@ -1538,12 +1538,20 @@ test_expect_success 'a top layer written without a store leaves the stores below
 		mb_check 0 s4 s3 &&
 		test_trace2_data ancestry merge-base uncovered <two-modes.tr &&
 		git commit-graph verify --ancestry 2>err &&
-		test_grep "the ancestry store covers 3 of 4 commits" err &&
-		# Maintenance does not take it for stale.
+		test_grep "the ancestry store covers 3 of 4 commits" err
+	) &&
+	# Maintenance takes the top layer for stale and gives it a store.
+	rm -rf splitmaint &&
+	cp -R splitrepo splitmaint &&
+	(
+		cd splitmaint &&
 		GIT_TRACE2_EVENT="$PWD/m.tr" git -c commitGraph.writeAncestry=true \
 			-c maintenance.commit-graph.auto=1 \
 			maintenance run --auto --task=commit-graph &&
-		test_grep ! "\"git\",\"commit-graph\",\"write\"" m.tr
+		test_grep "\"git\",\"commit-graph\",\"write\"" m.tr &&
+		git commit-graph verify --ancestry 2>err &&
+		test_must_be_empty err &&
+		mb_check 1 s4 s3
 	)
 '
 
@@ -2755,13 +2763,44 @@ test_expect_success 'auto maintenance does not rewrite a graph whose store it ca
 	)
 '
 
+test_expect_success PERL_TEST_HELPERS 'maintenance rebuilds over a corrupt base store in full' '
+	git init retry &&
+	(
+		cd retry &&
+		# keep commits from running the commit-graph task themselves
+		git config maintenance.auto false &&
+		test_commit k1 &&
+		test_commit k2 &&
+		test_commit k3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry \
+			--no-progress &&
+		# zero the count of k3, the parent of the coming commit, so
+		# that appending to this store fails
+		ancestry_widths &&
+		ancestry_bits_set CNTS 2 "$A_PB" 0 &&
+		ancestry_fixup_checksum &&
+		test_commit k4 &&
+		git config commitGraph.writeAncestry true &&
+		git config maintenance.commit-graph.auto 1 &&
+		GIT_TRACE2_EVENT="$PWD/first.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep "\"git\",\"commit-graph\",\"write\"" first.tr &&
+		test_grep "\"value\":\"corrupt-base\"" first.tr &&
+		test_grep "\"key\":\"full-build\"" first.tr &&
+		git commit-graph verify --ancestry &&
+		GIT_TRACE2_EVENT="$PWD/again.tr" \
+			git maintenance run --auto --task=commit-graph &&
+		test_grep ! "\"git\",\"commit-graph\",\"write\"" again.tr
+	)
+'
+
 test_expect_success 'a lock left behind stops retries until its layer expires' '
 	git init leftlock &&
 	(
 		cd leftlock &&
 		git config maintenance.auto false &&
 		test_commit l1 &&
-		git commit-graph write --reachable --split --no-ancestry --no-progress &&
+		git commit-graph write --reachable --split --ancestry --no-progress &&
 		test_commit l2 &&
 		git commit-graph write --reachable --split=no-merge --no-ancestry \
 			--no-progress &&
@@ -2772,14 +2811,13 @@ test_expect_success 'a lock left behind stops retries until its layer expires' '
 		GIT_TRACE2_EVENT="$PWD/held.tr" \
 			git maintenance run --auto --task=commit-graph &&
 		test_grep ! "\"git\",\"commit-graph\",\"write\"" held.tr &&
-		# without the lock, the same run writes
-		rm -f "$lock" &&
+		# without the lock, the same run writes; then restore the lock
+		mv "$lock" lock.saved &&
 		GIT_TRACE2_EVENT="$PWD/free.tr" \
 			git maintenance run --auto --task=commit-graph &&
 		test_grep "\"git\",\"commit-graph\",\"write\"" free.tr &&
-		ancestry_exists &&
+		mv lock.saved "$lock" &&
 		# a running build may hold a fresh lock; an old one is left behind
-		>"$lock" &&
 		first=$(head -n 1 $graphdir/commit-graph-chain) &&
 		fresh=$graphdir/graph-$first.ancestry.lock &&
 		>"$fresh" &&

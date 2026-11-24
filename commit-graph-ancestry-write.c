@@ -103,11 +103,12 @@ int commit_graph_ancestry_stale(struct repository *r)
 	if (!stale)
 		return 0;
 	/*
-	 * Readers serve the commits below a top layer without a store from
-	 * the deepest chain of stores that assembles, so a rebuild is due only
-	 * when none does.
+	 * Probe the chain of the top layer, so that a top layer without a
+	 * store and holes below it count as stale: the next write appends to
+	 * the deepest chain that assembles; see write_ancestry_store().
 	 */
-	store = open_deepest_ancestry_chain(r, g, NULL, NULL);
+	store = open_commit_graph_ancestry_chain(
+		r, &g->oid, g->num_commits + g->num_commits_in_base, NULL);
 	stale = !store;
 	free_commit_graph_ancestry(store);
 	return stale;
