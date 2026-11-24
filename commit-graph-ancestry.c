@@ -1097,40 +1097,115 @@ static int ancestry_has_checkpoint(const struct commit_graph_ancestry *store,
 }
 
 /*
+ * Iterate over a vector in key order: a full checkpoint's payload, if any,
+ * raised by a sorted delta, decoded as it is consumed. Exhausted inputs read as
+ * the key UINT32_MAX.
+ */
+struct ancestry_vec_iter {
+	const unsigned char *q, *end;
+	uint32_t i, n, prev, key, val;
+	const struct ancestry_vec *delta;
+	uint32_t j, delta_key;
+	unsigned bad:1;
+};
+
+static inline void ancestry_vec_iter_advance(struct ancestry_vec_iter *it)
+{
+	if (it->i == it->n) {
+		/* A record holds exactly its count of pairs. */
+		if (it->q != it->end)
+			it->bad = 1;
+		it->key = UINT32_MAX;
+		return;
+	}
+	if (ancestry_pair_read(&it->q, it->end, it->i, it->prev, &it->key,
+			       &it->val)) {
+		it->bad = 1;
+		it->n = it->i;
+		it->key = UINT32_MAX;
+		return;
+	}
+	it->prev = it->key;
+	it->i++;
+}
+
+/*
+ * Iterate over `delta` raised by the FULL checkpoint record [p, end), if
+ * any: an entry count, then the payload.
+ */
+static void ancestry_vec_iter_init(struct ancestry_vec_iter *it,
+				   const unsigned char *p,
+				   const unsigned char *end,
+				   const struct ancestry_vec *delta)
+{
+	memset(it, 0, sizeof(*it));
+	if (p) {
+		it->q = p + GRAPH_ANCESTRY_FULL_HEADER;
+		it->end = end;
+		it->n = get_be32(p);
+	}
+	it->delta = delta;
+	it->delta_key = delta && delta->nr ? delta->key[0] : UINT32_MAX;
+	ancestry_vec_iter_advance(it);
+}
+
+/* Returns 1 and sets *key and *val, or 0 at the end or when malformed. */
+static inline int ancestry_vec_iter_next(struct ancestry_vec_iter *it,
+					 uint32_t *key, uint32_t *val)
+{
+	if (it->key < it->delta_key) {
+		*key = it->key;
+		*val = it->val;
+		ancestry_vec_iter_advance(it);
+		return 1;
+	}
+	if (it->delta_key == UINT32_MAX)
+		return 0;
+	*key = it->delta_key;
+	*val = it->delta->val[it->j];
+	if (it->key == *key) {
+		if (it->val > *val)
+			*val = it->val;
+		ancestry_vec_iter_advance(it);
+	}
+	it->delta_key = ++it->j < it->delta->nr ? it->delta->key[it->j]
+					       : UINT32_MAX;
+	return 1;
+}
+
+/*
  * Load the FULL checkpoint record [p, end), raised by the sorted vector
  * `delta` (NULL for none), into a fresh ancestry_vec, or NULL when its
- * varint payload is malformed or does not end with its count of pairs.
+ * varint payload is malformed.
  */
 struct ancestry_vec *
 ancestry_store_load(const unsigned char *p, const unsigned char *end,
 		    const struct ancestry_vec *delta)
 {
-	uint32_t n = get_be32(p), prev = 0;
+	struct ancestry_vec_iter it;
 	struct ancestry_vec *v;
+	uint32_t key, val;
 
-	p += GRAPH_ANCESTRY_FULL_HEADER;
 	/* Every entry takes at least two bytes. */
-	if (n > (size_t)(end - p) / 2)
+	if (get_be32(p) >
+	    (size_t)(end - p - GRAPH_ANCESTRY_FULL_HEADER) / 2)
 		return NULL;
 
+	ancestry_vec_iter_init(&it, p, end, delta);
 	v = ancestry_vec_new();
-	if (n) {
-		ALLOC_ARRAY(v->key, n);
-		ALLOC_ARRAY(v->val, n);
-		v->alloc = n;
+	v->alloc = st_add(it.n, delta ? delta->nr : 0);
+	if (!v->alloc && !it.bad)
+		return v;
+	ALLOC_ARRAY(v->key, v->alloc);
+	ALLOC_ARRAY(v->val, v->alloc);
+	while (ancestry_vec_iter_next(&it, &key, &val)) {
+		v->key[v->nr] = key;
+		v->val[v->nr++] = val;
 	}
-	for (; v->nr < n; v->nr++) {
-		if (ancestry_pair_read(&p, end, v->nr, prev, &v->key[v->nr],
-				       &v->val[v->nr]))
-			break;
-		prev = v->key[v->nr];
-	}
-	if (v->nr < n || p != end) {
+	if (it.bad) {
 		ancestry_vec_unref(v);
 		return NULL;
 	}
-	if (delta)
-		ancestry_vec_max_into(v, delta, NULL, NULL);
 	return v;
 }
 
@@ -1333,6 +1408,15 @@ ancestry_checkpoint_load(const struct commit_graph_ancestry *store,
 }
 
 /*
+ * A reconstruction walk's result before materialization: the vector of the
+ * commit is `vec`, raised by the FULL checkpoint at `checkpoint` if set.
+ */
+struct ancestry_walk_result {
+	const unsigned char *checkpoint, *checkpoint_end;
+	struct ancestry_vec *vec;
+};
+
+/*
  * Whether walk index `w` belongs to one of the parents at the graph positions
  * `parents`, or is NONE for a root.
  */
@@ -1443,30 +1527,87 @@ int ancestry_gather(const struct commit_graph_ancestry *store,
 }
 
 /*
- * Reconstruct the vector of the commit at `pos` as the maximum of what the
- * walk to a checkpoint or root gathers and that checkpoint's vector. Returns
- * NULL on a malformed store; the caller frees the vector.
+ * Reconstruct the vector of the commit at walk index `w` as the maximum of
+ * what the walk to a checkpoint or root gathers and that checkpoint's vector,
+ * leaving a full checkpoint unloaded in *res. Returns -1 on a malformed store.
  */
+static int ancestry_reconstruct_walk(const struct commit_graph_ancestry *store,
+				     uint32_t w, struct ancestry_walk_result *res)
+{
+	struct ancestry_gather g = { 0 };
+
+	memset(res, 0, sizeof(*res));
+	switch (ancestry_gather(store, w, NULL, NULL, NULL, &g)) {
+	case ANCESTRY_STOP_ROOT:
+		break;
+	case ANCESTRY_STOP_CHECKPOINT:
+		res->checkpoint = g.root;
+		res->checkpoint_end = g.root_end;
+		break;
+	default:
+		free(g.pairs);
+		return -1;
+	}
+	ancestry_stats.reconstruct_pairs += g.nr;
+	res->vec = ancestry_vec_coalesce_pairs(g.pairs, g.nr);
+	free(g.pairs);
+	return 0;
+}
+
+/*
+ * Visit the chains two walk results share with the lower of their positions,
+ * in one pass over both.
+ */
+struct ancestry_min_iter {
+	struct ancestry_vec_iter a, b;
+	uint32_t ka, va, kb, vb;
+	unsigned advance_a:1, advance_b:1;
+};
+
+static void ancestry_min_iter_init(struct ancestry_min_iter *it,
+				   const struct ancestry_walk_result *a,
+				   const struct ancestry_walk_result *b)
+{
+	ancestry_vec_iter_init(&it->a, a->checkpoint, a->checkpoint_end, a->vec);
+	ancestry_vec_iter_init(&it->b, b->checkpoint, b->checkpoint_end, b->vec);
+	it->advance_a = it->advance_b = 1;
+}
+
+static inline int ancestry_min_iter_next(struct ancestry_min_iter *it,
+					 uint32_t *key, uint32_t *min)
+{
+	for (;;) {
+		if (it->advance_a &&
+		    !ancestry_vec_iter_next(&it->a, &it->ka, &it->va))
+			return 0;
+		if (it->advance_b &&
+		    !ancestry_vec_iter_next(&it->b, &it->kb, &it->vb))
+			return 0;
+		it->advance_a = it->ka <= it->kb;
+		it->advance_b = it->kb <= it->ka;
+		if (it->ka == it->kb) {
+			*key = it->ka;
+			*min = it->va < it->vb ? it->va : it->vb;
+			return 1;
+		}
+	}
+}
+
+/* Reconstruct and materialize the vector of `pos`. Caller frees it. */
 static struct ancestry_vec *ancestry_reconstruct(
 	const struct commit_graph_ancestry *store, uint32_t pos)
 {
-	struct ancestry_gather g = { 0 };
-	struct ancestry_vec *v = NULL;
+	struct ancestry_walk_result res;
+	struct ancestry_vec *v;
 
-	switch (ancestry_gather(store, ancestry_walk_of(store, pos), NULL, NULL,
-				NULL, &g)) {
-	case ANCESTRY_STOP_ROOT:
-	case ANCESTRY_STOP_CHECKPOINT:
-		ancestry_stats.reconstruct_pairs += g.nr;
-		v = ancestry_vec_coalesce_pairs(g.pairs, g.nr);
-		break;
-	}
-	free(g.pairs);
-	if (v && g.root) {
-		struct ancestry_vec *delta = v;
-
-		v = ancestry_store_load(g.root, g.root_end, delta);
-		ancestry_vec_unref(delta);
+	if (ancestry_reconstruct_walk(store, ancestry_walk_of(store, pos), &res))
+		return NULL;
+	v = res.vec;
+	if (res.checkpoint) {
+		v = ancestry_store_load(res.checkpoint, res.checkpoint_end, v);
+		ancestry_vec_unref(res.vec);
+		if (!v)
+			return NULL;
 	}
 	return v;
 }
@@ -1635,11 +1776,11 @@ static int ancestry_ahead_behind(struct repository *r,
 				 struct commit *base, struct commit *tip,
 				 uint32_t *ahead, uint32_t *behind)
 {
-	struct ancestry_vec *vbase = NULL, *vtip = NULL;
+	struct ancestry_walk_result res[2] = { 0 };
+	struct ancestry_min_iter it;
 	const char *reason = NULL;
-	uint32_t pbase, ptip;
+	uint32_t pbase, ptip, key, min;
 	uint64_t shared = 0, cbase, ctip;
-	size_t i, j;
 	int ret = -1;
 
 	if (!ancestry_covers(store, base, &pbase) ||
@@ -1647,23 +1788,19 @@ static int ancestry_ahead_behind(struct repository *r,
 		reason = "uncovered";
 		goto out;
 	}
-	vbase = ancestry_reconstruct(store, pbase);
-	vtip = vbase ? ancestry_reconstruct(store, ptip) : NULL;
-	if (!vtip) {
+	if (ancestry_reconstruct_walk(store, ancestry_walk_of(store, pbase),
+				      &res[0]) ||
+	    ancestry_reconstruct_walk(store, ancestry_walk_of(store, ptip),
+				      &res[1])) {
 		reason = "reconstruct";
 		goto out;
 	}
-	for (i = j = 0; i < vbase->nr && j < vtip->nr; ) {
-		if (vbase->key[i] < vtip->key[j]) {
-			i++;
-		} else if (vbase->key[i] > vtip->key[j]) {
-			j++;
-		} else {
-			shared += vbase->val[i] < vtip->val[j] ?
-				  vbase->val[i] : vtip->val[j];
-			i++;
-			j++;
-		}
+	ancestry_min_iter_init(&it, &res[0], &res[1]);
+	while (ancestry_min_iter_next(&it, &key, &min))
+		shared += min;
+	if (it.a.bad || it.b.bad) {
+		reason = "reconstruct";
+		goto out;
 	}
 	cbase = ancestry_count_at(store, pbase);
 	ctip = ancestry_count_at(store, ptip);
@@ -1679,8 +1816,8 @@ static int ancestry_ahead_behind(struct repository *r,
 out:
 	if (reason)
 		ancestry_declined(r, "ahead-behind", reason);
-	ancestry_vec_unref(vbase);
-	ancestry_vec_unref(vtip);
+	ancestry_vec_unref(res[0].vec);
+	ancestry_vec_unref(res[1].vec);
 	return ret;
 }
 
@@ -1850,15 +1987,16 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 {
 	struct commit_graph_ancestry *store;
 	struct commit *pair[] = { a, b };
-	struct ancestry_vec *va = NULL, *vb = NULL;
+	struct ancestry_walk_result res[2] = { 0 };
+	struct ancestry_min_iter it;
 	struct ancestry_candidate *cand = NULL;
 	struct ancestry_candidate **order = NULL;
 	size_t ncand = 0, cand_alloc = 0;
 	struct commit_stack bases = COMMIT_STACK_INIT;
-	size_t i, j;
+	size_t i;
 	struct commit_list **tail = out;
 	const char *reason = NULL;
-	uint32_t pa, pb;
+	uint32_t key, min, pa, pb;
 	uint64_t shared = 0;
 	int ret = -1;
 
@@ -1880,30 +2018,21 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 		goto cleanup;
 	}
 
-	va = ancestry_reconstruct(store, pa);
-	vb = va ? ancestry_reconstruct(store, pb) : NULL;
-	if (!vb) {
+	if (ancestry_reconstruct_walk(store, ancestry_walk_of(store, pa),
+				      &res[0]) ||
+	    ancestry_reconstruct_walk(store, ancestry_walk_of(store, pb),
+				      &res[1])) {
 		reason = "reconstruct";
 		goto cleanup;
 	}
 
 	/* One candidate per shared chain, at the lower of the two positions. */
-	for (i = j = 0; i < va->nr && j < vb->nr; ) {
-		const struct commit_graph_ancestry *owner;
-		uint32_t key, min, slot, count;
+	ancestry_min_iter_init(&it, &res[0], &res[1]);
+	while (ancestry_min_iter_next(&it, &key, &min)) {
+		uint32_t slot, count;
+		const struct commit_graph_ancestry *owner =
+			ancestry_chain_slot(store, key, min, &slot);
 
-		if (va->key[i] != vb->key[j]) {
-			if (va->key[i] < vb->key[j])
-				i++;
-			else
-				j++;
-			continue;
-		}
-		key = va->key[i];
-		min = va->val[i] < vb->val[j] ? va->val[i] : vb->val[j];
-		i++;
-		j++;
-		owner = ancestry_chain_slot(store, key, min, &slot);
 		if (!owner) {
 			reason = "resolve";
 			goto cleanup;	/* malformed store; never guess */
@@ -1920,6 +2049,10 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 		cand[ncand].dropped = 0;
 		ncand++;
 		shared += min;
+	}
+	if (it.a.bad || it.b.bad) {
+		reason = "reconstruct";
+		goto cleanup;
 	}
 
 	/*
@@ -1960,8 +2093,8 @@ int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 cleanup:
 	if (reason)
 		ancestry_declined(r, "merge-base", reason);
-	ancestry_vec_unref(va);
-	ancestry_vec_unref(vb);
+	ancestry_vec_unref(res[0].vec);
+	ancestry_vec_unref(res[1].vec);
 	free(cand);
 	free(order);
 	commit_stack_clear(&bases);
@@ -2397,12 +2530,14 @@ int verify_commit_graph_ancestry(struct repository *r, struct commit_graph *g,
 /*
  * Whether the covered commit at pos reaches chain position `cpos` on `chain`.
  * Every entry a walk gathers bounds the vector from below, so the walk stops
- * at the first that reaches it, and else reads the checkpoint it stops at.
+ * at the first that reaches it, and else reads one chain of the checkpoint.
  */
 static int ancestry_reaches(const struct commit_graph_ancestry *store,
 			    uint32_t pos, uint32_t chain, uint32_t cpos)
 {
 	struct ancestry_gather g = { .target_chain = chain, .target_pos = cpos };
+	struct ancestry_vec_iter it;
+	uint32_t key, val;
 	int ret;
 
 	ret = ancestry_gather(store, ancestry_walk_of(store, pos), NULL, NULL,
@@ -2412,13 +2547,12 @@ static int ancestry_reaches(const struct commit_graph_ancestry *store,
 		for (size_t i = 0; i < g.nr; i++)
 			if (g.pairs[i].key == chain && g.pairs[i].val >= cpos)
 				ret = 1;
-		if (!ret && g.root) {
-			struct ancestry_vec *v =
-				ancestry_store_load(g.root, g.root_end, NULL);
-
-			ret = v ? ancestry_vec_get(v, chain) >= cpos : -1;
-			ancestry_vec_unref(v);
-		}
+		/* Read on past the chain, as readers of the whole vector do. */
+		ancestry_vec_iter_init(&it, g.root, g.root_end, NULL);
+		while (!ret && ancestry_vec_iter_next(&it, &key, &val))
+			ret = key == chain && val >= cpos;
+		if (it.bad)
+			ret = -1;
 	} else {
 		ret = ret == ANCESTRY_STOP_FOUND ? 1 : -1;
 	}

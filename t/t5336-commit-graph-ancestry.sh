@@ -1196,6 +1196,43 @@ test_expect_success PERL_TEST_HELPERS 'a corrupt checkpoint entry count falls ba
 	)
 '
 
+test_expect_success PERL_TEST_HELPERS 'ancestor checks read a corrupt checkpoint record only up to their chain' '
+	git init prechain &&
+	(
+		cd prechain &&
+		test_commit base &&
+		git branch -M main &&
+		for b in s t
+		do
+			git checkout -q -b $b main &&
+			test_commit ${b}1 &&
+			test_commit ${b}2 &&
+			git checkout -q main &&
+			git merge -q --no-ff -m "merge $b" $b || return 1
+		done &&
+		git checkout -q s &&
+		test_commit s3 &&
+		git checkout -q main &&
+		test_commit_bulk 4 &&
+		git -c commitGraph.ancestryCheckpointSpacing=8 \
+			commit-graph write --reachable --ancestry --no-progress &&
+		# main stops at the only checkpoint, a FULL record of three
+		# chains: main, s, and t; claim more entries than it holds
+		test "$(ancestry_be $(ancestry_chunk_offset FCKD) 4)" = 3 &&
+		ancestry_corrupt FCKD 0 7ffffff0 &&
+		# s2 is on a chain before the end of the record
+		ancestry_two_modes --kind=containment \
+			merge-base --is-ancestor s2 main &&
+		# t2 is on the last chain, s3 above what the record holds for
+		# s: both need the whole record, and decline
+		ancestry_two_modes --walk --kind=containment \
+			merge-base --is-ancestor t2 main &&
+		test_trace2_data ancestry containment reconstruct <two-modes.tr &&
+		ancestry_two_modes --walk --kind=containment \
+			merge-base --is-ancestor s3 main
+	)
+'
+
 test_expect_success PERL_TEST_HELPERS 'a checkpoint record of no entries but a payload is declined' '
 	git init emptyfull &&
 	(
