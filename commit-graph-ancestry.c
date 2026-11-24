@@ -120,11 +120,18 @@ static inline int ancestry_pair_read(const unsigned char **p,
 				     uint32_t i, uint32_t prev,
 				     uint32_t *key, uint32_t *val)
 {
+	const unsigned char *q = *p;
 	uint32_t gap;
 
-	if (ancestry_varint_read(p, end, &gap) ||
-	    ancestry_varint_read(p, end, val))
+	/* Most pairs are two single-byte varints. */
+	if (end - q >= 2 && !((q[0] | q[1]) & 0x80)) {
+		gap = q[0];
+		*val = q[1];
+		*p = q + 2;
+	} else if (ancestry_varint_read(p, end, &gap) ||
+		   ancestry_varint_read(p, end, val)) {
 		return -1;
+	}
 	*key = i ? prev + gap + 1 : gap;
 	return i && *key <= prev ? -1 : 0;
 }
