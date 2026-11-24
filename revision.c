@@ -41,6 +41,7 @@
 #include "trace2.h"
 #include "commit-reach.h"
 #include "commit-graph.h"
+#include "commit-graph-ancestry.h"
 #include "prio-queue.h"
 #include "hashmap.h"
 #include "utf8.h"
@@ -1117,6 +1118,22 @@ static void try_to_simplify_commit(struct rev_info *revs, struct commit *commit)
 		commit->object.flags |= TREESAME;
 }
 
+/*
+ * Mark a commit that the excluded tips reach UNINTERESTING. When the store
+ * cannot tell, stop asking: the walk then decides as without the store.
+ */
+static void mark_excluded(struct rev_info *revs, struct commit *c)
+{
+	int reached = ancestry_probe_contains(revs->ancestry_excluded, c);
+
+	if (reached > 0) {
+		c->object.flags |= UNINTERESTING;
+	} else if (reached < 0) {
+		ancestry_probe_free(revs->ancestry_excluded);
+		revs->ancestry_excluded = NULL;
+	}
+}
+
 static int process_parents(struct rev_info *revs, struct commit *commit,
 			   struct prio_queue *queue)
 {
@@ -1173,6 +1190,16 @@ static int process_parents(struct rev_info *revs, struct commit *commit,
 		}
 		return 0;
 	}
+
+	/*
+	 * UNINTERESTING reaches a commit only once the walk has parsed the
+	 * commits between it and an excluded tip, so simplifying this commit,
+	 * or showing a parent, would depend on how far the walk has come.
+	 * Mark the parents that the excluded tips reach now.
+	 */
+	for (parent = commit->parents;
+	     revs->ancestry_excluded && parent; parent = parent->next)
+		mark_excluded(revs, parent->item);
 
 	/*
 	 * Ok, the commit wasn't uninteresting. Try to
@@ -1479,6 +1506,17 @@ static int limit_list(struct rev_info *revs)
 		}
 		if (obj->flags & UNINTERESTING) {
 			mark_parents_uninteresting(revs, commit);
+			/*
+			 * With exact flags from the ancestry store, no commit
+			 * still to come is interesting once every one queued
+			 * is not, and no shown one turns uninteresting later.
+			 */
+			if (revs->ancestry_excluded && revs->max_age == -1) {
+				if (everybody_uninteresting(&queue,
+							    &interesting_cache))
+					break;
+				continue;
+			}
 			slop = still_interesting(&queue, date, slop, &interesting_cache);
 			if (slop)
 				continue;
@@ -3324,6 +3362,7 @@ void release_revisions(struct rev_info *revs)
 	commit_list_free(revs->commits);
 	clear_prio_queue(&revs->commit_queue);
 	commit_list_free(revs->ancestry_path_bottoms);
+	ancestry_probe_free(revs->ancestry_excluded);
 	release_display_notes(&revs->notes_opt);
 	object_array_clear(&revs->pending);
 	object_array_clear(&revs->boundary_commits);
@@ -4034,6 +4073,24 @@ int prepare_revision_walk(struct rev_info *revs)
 		}
 	}
 	object_array_clear(&old_pending);
+
+	/*
+	 * Which commits the walk shows, and how it simplifies history,
+	 * depends on which commits are UNINTERESTING (see process_parents());
+	 * let the ancestry store tell.
+	 */
+	if (!revs->exclude_first_parent_only &&
+	    commit_graph_ancestry_enabled(revs->repo)) {
+		struct commit_list *excluded = NULL, *p;
+
+		for (p = revs->commits; p; p = p->next)
+			if (p->item->object.flags & UNINTERESTING)
+				commit_list_insert(p->item, &excluded);
+		revs->ancestry_excluded = ancestry_probe_new(revs->repo, excluded);
+		commit_list_free(excluded);
+		for (p = revs->commits; revs->ancestry_excluded && p; p = p->next)
+			mark_excluded(revs, p->item);
+	}
 
 	/* Signal whether we need per-parent treesame decoration */
 	if (revs->simplify_merges ||

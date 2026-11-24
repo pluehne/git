@@ -61,6 +61,7 @@
 #define DECORATE_SHORT_REFS	1
 #define DECORATE_FULL_REFS	2
 
+struct ancestry_probe;
 struct log_info;
 struct repository;
 struct rev_info;
@@ -372,6 +373,8 @@ struct rev_info {
 
 	struct commit_list *previous_parents;
 	struct commit_list *ancestry_path_bottoms;
+	/* what the excluded tips reach, from the ancestry store */
+	struct ancestry_probe *ancestry_excluded;
 	const char *break_bar;
 
 	struct revision_sources *sources;

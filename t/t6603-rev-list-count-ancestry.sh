@@ -220,4 +220,170 @@ test_expect_success 'counts under clock skew are exact' '
 	)
 '
 
+test_expect_success 'simplification knows which parents the excluded tips reach' '
+	# X merges P1 and M and keeps P1s f. P1 lies below the excluded M, so
+	# M is the only relevant parent of X, and X differs from it: X is
+	# shown, however the range is spelled and however far the walk got.
+	git init -b main simplify &&
+	(
+		cd simplify &&
+		echo v0 >f &&
+		echo x >g &&
+		git add f g &&
+		test_tick &&
+		git commit -m root &&
+		echo p1 >g &&
+		test_tick &&
+		git commit -am P1 &&
+		echo m1 >g &&
+		test_tick &&
+		git commit -am m1 &&
+		echo v1 >f &&
+		test_tick &&
+		git commit -am M &&
+		git tag M &&
+		git checkout -b side HEAD~2 &&
+		test_tick &&
+		git merge --no-ff --no-commit M &&
+		echo v0 >f &&
+		git add f &&
+		git commit -m X &&
+		echo a >g &&
+		test_tick &&
+		git commit -am A &&
+		git tag A &&
+		git checkout main &&
+		echo b >g &&
+		test_tick &&
+		git commit -am B &&
+		git tag B &&
+		ancestry_write &&
+		echo X >expect &&
+		for range in "A...B" "^M A B" "A B ^M" "A ^M"
+		do
+			git log --format=%s $range -- f >actual &&
+			test_cmp expect actual || return 1
+		done
+	)
+'
+
+test_expect_success 'walks under clock skew show no excluded commits' '
+	# R lies below X, but the path from X to R goes through A1..A8, all
+	# dated long before R: a date-ordered walk reaches R from Q, and
+	# stops before the exclusion from X does.
+	git init -b main skew &&
+	(
+		cd skew &&
+		echo r >f &&
+		echo x >g &&
+		git add f g &&
+		GIT_COMMITTER_DATE="@100 +0000" git commit -m R &&
+		git checkout -b x &&
+		for i in 1 2 3 4 5 6 7 8
+		do
+			echo a$i >g &&
+			GIT_COMMITTER_DATE="@$((10 + i)) +0000" \
+				git commit -am A$i || return 1
+		done &&
+		echo x2 >g &&
+		GIT_COMMITTER_DATE="@300 +0000" git commit -am X &&
+		git checkout main &&
+		echo q >f &&
+		GIT_COMMITTER_DATE="@200 +0000" git commit -am Q &&
+		echo y >g &&
+		GIT_COMMITTER_DATE="@400 +0000" git commit -am Y &&
+		ancestry_write &&
+		echo Q >expect &&
+		git log --format=%s x..main -- f >actual &&
+		test_cmp expect actual &&
+		git log --topo-order --format=%s x..main -- f >actual &&
+		test_cmp expect actual &&
+		test_write_lines Y Q >expect &&
+		git log --format=%s x..main >actual &&
+		test_cmp expect actual
+	)
+'
+
+test_expect_success 'the exact stop leaves --since to the date-based walk' '
+	# --since marks O UNINTERESTING by its date, and that reaches P,
+	# which the walk showed already, only through Q1 and Q2 below O.
+	# The walk must go on to them instead of stopping once every
+	# queued commit is excluded.
+	git init since &&
+	(
+		cd since &&
+		t=$(git write-tree) &&
+		dag_since () {
+			_date=$1 &&
+			shift &&
+			GIT_COMMITTER_DATE="@$((1000000000 + _date)) +0000" \
+				git commit-tree $t "$@"
+		} &&
+		r=$(dag_since 100 -m R) &&
+		p=$(dag_since 300 -m P -p $r) &&
+		q2=$(dag_since 30 -m Q2 -p $p) &&
+		q1=$(dag_since 40 -m Q1 -p $q2) &&
+		o=$(dag_since 50 -m O -p $q1) &&
+		c=$(dag_since 400 -m C -p $p) &&
+		m=$(dag_since 500 -m M -p $c -p $o) &&
+		git update-ref refs/heads/main $m &&
+		ancestry_write &&
+		git -c commitGraph.readAncestry=false log --format=%s \
+			--since=@1000000200 ^$r $m >expect &&
+		test_write_lines M C >expect.exact &&
+		test_cmp expect.exact expect &&
+		git log --format=%s --since=@1000000200 ^$r $m >actual &&
+		test_cmp expect actual
+	)
+'
+
+test_expect_success 'the store decides exclusion for many excluded tips' '
+	# The skew history from above, plus 32 unrelated excluded tips:
+	# the date-based walk shows R, which x reaches; the store does not.
+	(
+		cd skew &&
+		git checkout -q --orphan other &&
+		git rm -q -rf . &&
+		test_commit_bulk --id=o 32 &&
+		git checkout -q main &&
+		ancestry_write &&
+		git rev-list other >tips &&
+		git -c commitGraph.readAncestry=false log --format=%s \
+			x..main --not $(cat tips) >expect &&
+		test_write_lines Y Q R >expect.leak &&
+		test_cmp expect.leak expect &&
+		test_write_lines Y Q >expect &&
+		git log --format=%s x..main --not $(cat tips) >actual &&
+		test_cmp expect actual
+	)
+'
+
+test_expect_success 'range walks ask the store which commits they exclude' '
+	# Without skew the walk shows the same commits either way; the
+	# probe statistics tell that the store decided.
+	git init -b main ranges &&
+	(
+		cd ranges &&
+		test_commit r0 &&
+		git checkout -q -b a &&
+		test_commit a1 &&
+		test_commit a2 &&
+		git checkout -q -b c main &&
+		test_commit c1 &&
+		git checkout -q main &&
+		test_commit m1 &&
+		git merge -q --no-ff -m m2 a &&
+		test_commit m3 &&
+		ancestry_write &&
+		for args in "a..main" "^a ^c main" "main --not a c" \
+			    "a...main" "c..main -- a1.t"
+		do
+			ancestry_two_modes --kind=containment \
+				rev-list $args || return 1
+		done &&
+		ancestry_two_modes --kind=containment \
+			log --format=%s ^a ^c main -- m3.t
+	)
+'
+
 test_done
