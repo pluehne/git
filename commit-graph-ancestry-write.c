@@ -168,6 +168,20 @@ int commit_graph_ancestry_stale(struct repository *r)
  */
 #define GRAPH_ANCESTRY_MAX_CHECKPOINT_SPACING 65536
 
+/* Like ancestry_vec_lower_bound(), for a key not below the one at `from`. */
+static size_t ancestry_vec_gallop(const struct ancestry_vec *v, size_t from,
+				  uint32_t k)
+{
+	size_t lo = from, hi, step = 1;
+
+	while (lo + step < v->nr && v->key[lo + step] < k) {
+		lo += step;
+		step *= 2;
+	}
+	hi = lo + step < v->nr ? lo + step : v->nr;
+	return ancestry_vec_search(v, lo, hi, k);
+}
+
 /* Remove chain k's entry, if any. */
 static void ancestry_vec_remove(struct ancestry_vec *v, uint32_t k)
 {
@@ -276,7 +290,8 @@ static void anchored_set_anchor(struct anchored_vec *v, struct ancestry_vec *b,
 }
 
 /*
- * Like ancestry_vec_max_into(), over the full views of both vectors.
+ * Like ancestry_vec_max_into(). Vectors on the same anchor fold only src's
+ * patch; others merge their full views.
  */
 static void anchored_max_into(struct anchored_vec *dst,
 			      const struct anchored_vec *src,
@@ -292,6 +307,42 @@ static void anchored_max_into(struct anchored_vec *dst,
 		ancestry_vec_max_into(dst->patch, src->patch, merge_delta, sum);
 		return;
 	}
+	/*
+	 * An anchor is the vector of a commit, which every descendant's
+	 * vector dominates. When src has none, or dst reaches the commit of
+	 * src's anchor, only src's patch can add anything.
+	 */
+	if (!src->anchor || dst->anchor == src->anchor ||
+	    anchored_get(dst, src->anchor_chain) >= src->anchor_pos) {
+		const struct ancestry_vec *p = src->patch;
+		size_t pi = 0, ai = 0;
+
+		if (!p || !p->nr)
+			return;
+		/* src's keys ascend, so look them up with moving cursors. */
+		raised = ancestry_vec_new();
+		for (uint32_t i = 0; i < p->nr; i++) {
+			uint32_t k = p->key[i], cur = 0;
+
+			pi = ancestry_vec_gallop(dst->patch, pi, k);
+			if (pi < dst->patch->nr && dst->patch->key[pi] == k) {
+				cur = dst->patch->val[pi];
+			} else if (dst->anchor) {
+				ai = ancestry_vec_gallop(dst->anchor, ai, k);
+				if (ai < dst->anchor->nr &&
+				    dst->anchor->key[ai] == k)
+					cur = dst->anchor->val[ai];
+			}
+			if (p->val[i] <= cur)
+				continue;
+			ancestry_vec_raise(raised, k, p->val[i]);
+			ancestry_fold_raise(merge_delta, sum, k, p->val[i], cur);
+		}
+		ancestry_vec_max_into(dst->patch, raised, NULL, NULL);
+		ancestry_vec_unref(raised);
+		return;
+	}
+
 	raised = ancestry_vec_new();
 	hs = anchored_iter_next(&si, &sk, &sv);
 	hd = anchored_iter_next(&di, &dk, &dv);
