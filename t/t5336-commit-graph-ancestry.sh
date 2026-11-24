@@ -2273,6 +2273,164 @@ test_expect_success 'an octopus with distinct parent merge bases counts exactly'
 	)
 '
 
+test_expect_success PERL_TEST_HELPERS 'corrupt base CHAIN values make a delta append fall back' '
+	git init dcorrupt &&
+	(
+		cd dcorrupt &&
+		test_commit dc1 &&
+		test_commit dc2 &&
+		test_commit dc3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		ancestry_widths &&
+		# corrupt the entry the append will read -- the first parent
+		# (dc3) of the coming delta commit; unread base entries are
+		# a matter for the verifier, not for the append. An all-ones
+		# chain tail is far out of range for a 3-commit base.
+		ppos=$(ancestry_graph_pos dc3) &&
+		w=$(ancestry_walk_index "$ppos") &&
+		set -- $(ancestry_chain_get "$w") &&
+		ancestry_chain_set "$w" $(( (1 << (A_CB - A_CPB - 3)) - 1 )) "$2" "$3" &&
+		test_commit dc4 &&
+		# the graph append succeeds; the ancestry append rejects the
+		# corrupt base, tracing the reason, and builds in full instead
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"corrupt-base\"" w.json &&
+		ls $graphdir/*.ancestry >ancestry.list &&
+		test_grep "\"key\":\"full-build\"" w.json &&
+		test_line_count = 2 ancestry.list &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'a base count out of range makes a delta append fall back' '
+	git init dcount &&
+	(
+		cd dcount &&
+		test_commit dn1 &&
+		test_commit dn2 &&
+		test_commit dn3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		# zero the count of dn3, the parent of the coming delta commit,
+		# in the third slot of the linear base
+		ancestry_widths &&
+		ancestry_bits_set CNTS 2 "$A_PB" 0 &&
+		ancestry_fixup_checksum &&
+		test_commit dn4 &&
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"corrupt-base\"" w.json &&
+		ls $graphdir/*.ancestry >ancestry.list &&
+		test_grep "\"key\":\"full-build\"" w.json &&
+		test_line_count = 2 ancestry.list &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'base counts summing above the total make a delta append fall back' '
+	git init dsum &&
+	(
+		cd dsum &&
+		test_commit r &&
+		git checkout -q -b side &&
+		test_commit s1 &&
+		git checkout -q -b main r &&
+		test_commit m1 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		# three for s1 and m1, so that a merge of both counts five of four
+		ancestry_widths &&
+		for slot in 0 1 2
+		do
+			if test "$(ancestry_bits_get CNTS $slot "$A_PB")" = 2
+			then
+				ancestry_bits_set CNTS $slot "$A_PB" 3 || return 1
+			fi || return 1
+		done &&
+		ancestry_fixup_checksum &&
+		git merge -q --no-ff -m merge side &&
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"corrupt-base\"" w.json
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'a merge parent with a base chain ID out of range makes a delta append fall back' '
+	git init dmcorrupt &&
+	(
+		cd dmcorrupt &&
+		test_commit dm1 &&
+		test_commit dm2 &&
+		test_commit dm3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		# the base is one chain, so chain ID 1 is in range for the
+		# whole graph but not for the base
+		ppos=$(ancestry_graph_pos dm2) &&
+		w=$(ancestry_walk_index "$ppos") &&
+		set -- $(ancestry_chain_get "$w") &&
+		ancestry_chain_set "$w" 1 "$2" "$3" &&
+		test_commit dm4 &&
+		m=$(git commit-tree -p dm4 -p dm2 -m merge "dm4^{tree}") &&
+		git update-ref refs/heads/merged "$m" &&
+		GIT_TRACE2_EVENT="$PWD/w.json" \
+			git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"corrupt-base\"" w.json &&
+		# the retry builds in full, and the result verifies
+		test_grep "\"full-build\"" w.json &&
+		git commit-graph verify --ancestry
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'a duplicated base chain coordinate declines the append' '
+	git init dupcoord &&
+	(
+		cd dupcoord &&
+		test_commit e1 &&
+		test_commit e2 &&
+		test_commit e3 &&
+		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
+		ancestry_header &&
+		# find the CHAIN entries holding chain positions 2 and 3 and
+		# copy the head coordinate over the position-2 commit: an
+		# in-range corruption the value guards cannot see
+		i=0 &&
+		src= &&
+		dst= &&
+		while test "$i" -lt "$AH_NUM"
+		do
+			cp=$(ancestry_chain_get "$i" | cut -d" " -f2) &&
+			if test "$cp" = 3
+			then
+				src=$i
+			elif test "$cp" = 2
+			then
+				dst=$i
+			fi &&
+			i=$(( i + 1 )) || exit 1
+		done &&
+		test -n "$src" &&
+		test -n "$dst" &&
+		tail3=$(ancestry_chain_get "$src" | cut -d" " -f1) &&
+		flags=$(ancestry_chain_get "$dst" | cut -d" " -f3) &&
+		ancestry_chain_set "$dst" "$tail3" 3 "$flags" &&
+		# a child on each of the two commits that now claim the head:
+		# both would extend the same chain to the same position
+		git branch b3 e3 &&
+		git branch b2 e2 &&
+		git checkout -q b3 &&
+		test_commit c4 &&
+		git checkout -q b2 &&
+		test_commit c5 &&
+		GIT_TRACE2_EVENT="$PWD/dc.json" \
+			git commit-graph write --reachable --split=no-merge \
+				--ancestry --no-progress &&
+		test_grep "\"key\":\"write-fallback\",\"value\":\"corrupt-base\"" dc.json &&
+		ls $graphdir/*.ancestry >ancestry.list &&
+		test_grep "\"key\":\"full-build\"" dc.json &&
+		test_line_count = 2 ancestry.list &&
+		git commit-graph verify --ancestry
+	)
+'
+
 test_expect_success 'layers keep their own checkpoint spacing across a chain' '
 	git init mixedk &&
 	(

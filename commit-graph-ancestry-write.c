@@ -2173,16 +2173,39 @@ static int write_ancestry_store(struct odb_source *source,
 		goto cleanup;
 	}
 
-	ctx.base_store = base_chain;
-	ctx.base_num_commits = base_num_commits;
-	ctx.num_commits = total - base_num_commits;
+	for (;;) {
+		ctx.base_store = base_chain;
+		ctx.base_num_commits = base_num_commits;
+		ctx.num_commits = total - base_num_commits;
 
-	/* Load only the commits above the base, reused as is. */
-	trace2_region_enter("ancestry", "load-sort", r);
-	ret = ancestry_write_load(&ctx);
-	trace2_region_leave("ancestry", "load-sort", r);
-	if (!ret)
-		ret = ancestry_write_layer(&ctx);
+		/* Load only the commits above the base, reused as is. */
+		trace2_region_enter("ancestry", "load-sort", r);
+		ret = ancestry_write_load(&ctx);
+		trace2_region_leave("ancestry", "load-sort", r);
+		if (!ret)
+			ret = ancestry_write_layer(&ctx);
+		if (!ret || !base_chain ||
+		    ctx.fallback_reason != ANCESTRY_WRITE_CORRUPT_BASE)
+			break;
+
+		/*
+		 * Every append over a corrupt base would fail the same way,
+		 * so build the whole chain over again, above no base.
+		 */
+		trace2_data_string("ancestry", r, "write-fallback",
+				   ancestry_write_reasons[ctx.fallback_reason].name);
+		ancestry_write_context_release(&ctx);
+		ctx = (struct ancestry_write_context) {
+			.r = r,
+			.g = g,
+			.report_progress = !!(flags & COMMIT_GRAPH_WRITE_PROGRESS),
+			.build = ANCESTRY_BUILD_INIT,
+			.total = total,
+		};
+		free_commit_graph_ancestry(base_chain);
+		base_chain = NULL;
+		base_num_commits = 0;
+	}
 	if (!ret) {
 		ret = ancestry_write_chunks(&ctx, &lk);
 		if (ret)
