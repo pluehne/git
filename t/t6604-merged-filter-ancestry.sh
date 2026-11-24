@@ -127,4 +127,26 @@ test_expect_success 'a base past the live layer limit falls back to the walk' '
 		branch --no-merged far
 '
 
+test_expect_success 'a base whose walk stops at a checkpoint keeps what it records' '
+	# Only the checkpoint below main records that main reaches the side
+	# branch; the probe must take it over, not just the walk above it.
+	git init ckpt &&
+	(
+		cd ckpt &&
+		test_commit base &&
+		git checkout -q -b side &&
+		test_commit s1 &&
+		test_commit s2 &&
+		git checkout -q - &&
+		git merge -q --no-ff -m merge side &&
+		test_commit_bulk --id=m 6 &&
+		git branch -f other side~1 &&
+		git -c commitGraph.ancestryCheckpointSpacing=2 \
+			commit-graph write --reachable --ancestry --no-progress &&
+		filter_check for-each-ref --format="%(refname)" \
+			--merged=HEAD --merged=base refs/heads/ &&
+		test_grep refs/heads/side two-modes.actual
+	)
+'
+
 test_done

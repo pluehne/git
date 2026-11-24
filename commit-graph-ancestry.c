@@ -2445,6 +2445,131 @@ void ancestry_probe_free(struct ancestry_probe *probe)
 	free(probe);
 }
 
+struct ancestry_probe_tip {
+	uint32_t pos, count;
+};
+
+static int ancestry_probe_tip_cmp(const void *va, const void *vb)
+{
+	const struct ancestry_probe_tip *a = va, *b = vb;
+
+	return a->count < b->count ? 1 : a->count > b->count ? -1 : 0;
+}
+
+/*
+ * Raise the cone by each pair, collecting the pairs on chains it does not
+ * have yet in `fresh`, so that inserting them costs one merge, not one move
+ * of the cone each.
+ */
+static void ancestry_probe_raise(struct ancestry_vec *cone,
+				 const struct ancestry_pair *pairs, size_t nr,
+				 struct ancestry_pair **fresh, size_t *fresh_nr,
+				 size_t *fresh_alloc)
+{
+	for (size_t i = 0; i < nr; i++) {
+		size_t lo = ancestry_vec_lower_bound(cone, pairs[i].key);
+
+		if (lo < cone->nr && cone->key[lo] == pairs[i].key) {
+			if (pairs[i].val > cone->val[lo])
+				cone->val[lo] = pairs[i].val;
+			continue;
+		}
+		ALLOC_GROW(*fresh, *fresh_nr + 1, *fresh_alloc);
+		(*fresh)[(*fresh_nr)++] = pairs[i];
+	}
+}
+
+static void ancestry_probe_merge_fresh(struct ancestry_vec *cone,
+				       struct ancestry_pair *fresh,
+				       size_t *fresh_nr)
+{
+	struct ancestry_vec *v;
+
+	if (!*fresh_nr)
+		return;
+	v = ancestry_vec_coalesce_pairs(fresh, *fresh_nr);
+	ancestry_vec_max_into(cone, v, NULL, NULL);
+	ancestry_vec_unref(v);
+	*fresh_nr = 0;
+}
+
+/*
+ * Fold the tips into the probe's cone, those with the most ancestors first.
+ * A tip's walk stops at the first commit the cone already reaches, as the
+ * cone reaches that commit's ancestors, too; only the positions and
+ * merge-deltas above it are new. So each commit is walked at most once,
+ * and a tip that the cone reaches costs one lookup.
+ */
+static int ancestry_probe_fold(struct ancestry_probe *probe,
+			       struct commit_list *tips, size_t n,
+			       const char **reason)
+{
+	struct commit_graph_ancestry *store = probe->store;
+	struct ancestry_vec *cone = probe->cone;
+	struct anchored_vec bound = { .anchor = cone };
+	struct ancestry_probe_tip *t;
+	struct ancestry_pair *fresh = NULL;
+	size_t fresh_nr = 0, fresh_alloc = 0, i = 0;
+	int ret = -1;
+
+	ALLOC_ARRAY(t, n);
+	for (; tips; tips = tips->next, i++) {
+		if (!ancestry_covers(store, tips->item, &t[i].pos)) {
+			*reason = "uncovered";
+			goto out;
+		}
+		t[i].count = ancestry_count_at(store, t[i].pos);
+	}
+	QSORT(t, n, ancestry_probe_tip_cmp);
+
+	for (i = 0; i < n; i++) {
+		struct ancestry_gather g = { 0 };
+		uint32_t chain, cpos;
+		int stop;
+
+		ancestry_chain_at(store, t[i].pos, &chain, &cpos);
+		if (!cpos) {
+			*reason = "reconstruct";
+			goto out;
+		}
+		if (ancestry_vec_get(cone, chain) >= cpos)
+			continue;
+		/* Chains not merged in yet only make this walk longer. */
+		if (fresh_nr > cone->nr / 4 + 64)
+			ancestry_probe_merge_fresh(cone, fresh, &fresh_nr);
+		stop = ancestry_gather(store, ancestry_walk_of(store, t[i].pos),
+				       NULL, NULL, &bound, &g);
+		if (stop == ANCESTRY_STOP_CHECKPOINT) {
+			struct ancestry_vec *v =
+				ancestry_store_load(g.root, g.root_end, NULL);
+
+			if (!v) {
+				free(g.pairs);
+				*reason = "reconstruct";
+				goto out;
+			}
+			ancestry_probe_merge_fresh(cone, fresh, &fresh_nr);
+			ancestry_vec_max_into(cone, v, NULL, NULL);
+			ancestry_vec_unref(v);
+		} else if (stop != ANCESTRY_STOP_REACHED &&
+			   stop != ANCESTRY_STOP_ROOT) {
+			free(g.pairs);
+			*reason = "reconstruct";
+			goto out;
+		}
+		ancestry_stats.reconstruct_pairs += g.nr;
+		ancestry_probe_raise(cone, g.pairs, g.nr, &fresh, &fresh_nr,
+				     &fresh_alloc);
+		free(g.pairs);
+	}
+	ancestry_probe_merge_fresh(cone, fresh, &fresh_nr);
+	ret = 0;
+out:
+	free(fresh);
+	free(t);
+	return ret;
+}
+
 struct ancestry_probe *ancestry_probe_new(struct repository *r,
 					  struct commit_list *tips)
 {
@@ -2453,7 +2578,7 @@ struct ancestry_probe *ancestry_probe_new(struct repository *r,
 	struct commit_list *p;
 	struct commit **arr;
 	size_t n = commit_list_count(tips), i = 0;
-	const char *reason = "reconstruct";
+	const char *reason = "fold";
 
 	if (!tips)
 		return NULL;
@@ -2469,21 +2594,8 @@ struct ancestry_probe *ancestry_probe_new(struct repository *r,
 	probe->r = r;
 	probe->store = store;
 	probe->cone = ancestry_vec_new();
-
-	for (p = tips; p; p = p->next) {
-		struct ancestry_vec *vt;
-		uint32_t pos;
-
-		if (!ancestry_covers(store, p->item, &pos)) {
-			reason = "uncovered";
-			goto fail;
-		}
-		vt = ancestry_reconstruct(store, pos);
-		if (!vt)
-			goto fail;
-		ancestry_vec_max_into(probe->cone, vt, NULL, NULL);
-		ancestry_vec_unref(vt);
-	}
+	if (ancestry_probe_fold(probe, tips, n, &reason))
+		goto fail;
 	ancestry_served(&ancestry_stats.containment, store->live);
 	return probe;
 
