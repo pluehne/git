@@ -1100,11 +1100,36 @@ ancestry_store_load(const unsigned char *p, const unsigned char *end,
 	return v;
 }
 
-static int ancestry_pair_cmp(const void *va, const void *vb)
+/* Sort pairs by key with an LSD radix sort over the bytes keys use. */
+static void ancestry_sort_pairs(struct ancestry_pair *pairs, size_t npairs)
 {
-	const struct ancestry_pair *a = va, *b = vb;
+	struct ancestry_pair *buf, *src = pairs, *dst;
+	uint32_t used = 0;
 
-	return a->key < b->key ? -1 : a->key > b->key;
+	if (npairs < 2)
+		return;
+	for (size_t i = 0; i < npairs; i++)
+		used |= pairs[i].key;
+	ALLOC_ARRAY(buf, npairs);
+	dst = buf;
+	for (int shift = 0; shift < 32 && (used >> shift); shift += 8) {
+		size_t count[256] = { 0 }, sum = 0;
+
+		for (size_t i = 0; i < npairs; i++)
+			count[(src[i].key >> shift) & 0xff]++;
+		for (int b = 0; b < 256; b++) {
+			size_t c = count[b];
+
+			count[b] = sum;
+			sum += c;
+		}
+		for (size_t i = 0; i < npairs; i++)
+			dst[count[(src[i].key >> shift) & 0xff]++] = src[i];
+		SWAP(src, dst);
+	}
+	if (src != pairs)
+		COPY_ARRAY(pairs, src, npairs);
+	free(buf);
 }
 
 /*
@@ -1166,7 +1191,7 @@ ancestry_vec_coalesce_pairs(struct ancestry_pair *pairs, size_t npairs)
 
 	if (!npairs)
 		return v;
-	QSORT(pairs, npairs, ancestry_pair_cmp);
+	ancestry_sort_pairs(pairs, npairs);
 	ALLOC_ARRAY(v->key, npairs);
 	ALLOC_ARRAY(v->val, npairs);
 	v->alloc = npairs;
