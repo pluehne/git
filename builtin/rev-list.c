@@ -28,6 +28,7 @@
 #include "commit-reach.h"
 #include "quote.h"
 #include "strbuf.h"
+#include "commit-graph-ancestry.h"
 
 struct rev_list_info {
 	struct rev_info *revs;
@@ -556,6 +557,77 @@ static inline int parse_missing_action_value(struct repository *repo,
 	return 0;
 }
 
+/*
+ * Count a single tip, a tip with one exclude, or --left-right A...B, from the
+ * commit-graph ancestry store.
+ */
+static int try_ancestry_count(struct rev_info *revs)
+{
+	struct object *left = NULL, *right = NULL;
+	struct commit *a = NULL, *b;
+	uint32_t left_count, right_count;
+
+	if (!revs->count || !commit_graph_ancestry_enabled(revs->repo) ||
+	    !rev_info_counts_all_reachable(revs))
+		return -1;
+
+	if (!revs->left_right) {
+		/*
+		 * One positive tip, and at most one excluded one, as in A..B,
+		 * B ^A, or B --not A: no other ranges, excludes, or --all.
+		 */
+		for (unsigned int i = 0; i < revs->pending.nr; i++) {
+			struct object *o = revs->pending.objects[i].item;
+			struct object **slot = o->flags & UNINTERESTING ?
+					      &left : &right;
+
+			if (*slot)
+				return -1;
+			*slot = o;
+		}
+	} else {
+		/* A..B leaves A UNINTERESTING: only A...B gets through. */
+		if (revs->max_count >= 0)
+			return -1;
+		for (unsigned int i = 0; i < revs->cmdline.nr; i++) {
+			struct rev_cmdline_entry *e = &revs->cmdline.rev[i];
+			struct object **slot = e->whence == REV_CMD_LEFT ?
+					      &left : &right;
+
+			if (e->whence == REV_CMD_MERGE_BASE)
+				continue;
+			/* --not makes both ends uninteresting. */
+			if ((e->whence != REV_CMD_LEFT &&
+			     e->whence != REV_CMD_RIGHT) ||
+			    *slot || (e->flags & UNINTERESTING))
+				return -1;
+			*slot = e->item;
+		}
+		if (!left)
+			return -1;
+	}
+	if (!right)
+		return -1;
+	if (left)
+		a = lookup_commit_reference_gently(revs->repo, &left->oid, 1);
+	b = lookup_commit_reference_gently(revs->repo, &right->oid, 1);
+	if (!b || (left && !a) ||
+	    (left ? commit_graph_ancestry_count_symmetric(revs->repo, a, b,
+							  &left_count,
+							  &right_count) :
+		    commit_graph_ancestry_count(revs->repo, b, &right_count)))
+		return -1;
+
+	if (revs->left_right) {
+		printf("%"PRIu32"\t%"PRIu32"\n", left_count, right_count);
+		return 0;
+	}
+	if (revs->max_count >= 0 && revs->max_count < right_count)
+		right_count = revs->max_count;
+	printf("%"PRIu32"\n", right_count);
+	return 0;
+}
+
 static int try_bitmap_count(struct rev_info *revs,
 			    int filter_provided_objects)
 {
@@ -954,6 +1026,10 @@ int cmd_rev_list(int argc,
 	if (show_progress)
 		progress = start_delayed_progress(the_repository,
 						  show_progress, 0);
+
+	if (!bisect_list && !(info.flags & REV_LIST_QUIET) &&
+	    !try_ancestry_count(&revs))
+		goto cleanup;
 
 	if (use_bitmap_index) {
 		if (!try_bitmap_count(&revs, filter_provided_objects))

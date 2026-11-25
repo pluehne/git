@@ -36,16 +36,15 @@ commitGraph.changedPaths::
 	always takes precedence over this configuration. Defaults to unset.
 
 commitGraph.readAncestry::
-	If true, compute ahead/behind counts, as `git for-each-ref` does for
-	`%(ahead-behind:<committish>)`, and the merge bases of two commits, as
-	`git merge-base` and commands such as `git merge` and `git rebase` do,
-	from the commit-graph ancestry store where possible, and by walking
-	otherwise, such as for more commits that no store covers than
-	`commitGraph.ancestryLiveLimit` allows. The store's merge bases come
-	newest first by committer date, ties in object ID order, so that
-	`git merge-base` without `--all` prints the newest when the store
-	answers. Ignored when `GIT_COMMIT_GRAPH_PARANOIA` is true, as the
-	store cannot check that the commits it answers about exist.
+	If true, answer ahead/behind, commit-count (`git rev-list --count`),
+	and merge-base queries, as well as the counts against an upstream
+	that `git status` and `git branch -vv` show, from the commit-graph
+	ancestry store where possible, and by walking otherwise, such as for
+	more commits that no store covers than `commitGraph.ancestryLiveLimit`
+	allows. The store's counts are exact, also where clock skew makes the
+	walk count too many, and its merge bases come newest first by
+	committer date, ties in object ID order, so that `git merge-base`
+	without `--all` prints the newest when the store answers.
 	Independent of `commitGraph.writeAncestry`. Defaults to false.
 
 commitGraph.readChangedPaths::

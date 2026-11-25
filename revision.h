@@ -123,6 +123,7 @@ struct ref_exclusions {
 struct oidset;
 struct topo_walk_info;
 
+/* See rev_info_counts_all_reachable() before adding walk options. */
 struct rev_info {
 	/*
 	 * Work queue of commits, stored as either a linked list or a
@@ -561,6 +562,15 @@ enum commit_action {
 
 enum commit_action get_commit_action(struct rev_info *revs,
 				     struct commit *commit);
+
+/*
+ * Whether the walk shows every commit that the positive tips reach and the
+ * negative ones do not, in no particular order: no option filters, limits,
+ * or adds commits, apart from --max-count. This must cover every rev_info
+ * field that get_commit_action() or limit_list() consults to skip commits;
+ * the commit-graph ancestry store counts such walks without walking.
+ */
+int rev_info_counts_all_reachable(const struct rev_info *revs);
 enum commit_action simplify_commit(struct rev_info *revs,
 				   struct commit *commit);
 

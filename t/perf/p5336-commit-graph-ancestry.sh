@@ -45,6 +45,20 @@ do
 			refs/ancestry-perf/far HEAD
 	'
 
+	test_perf "rev-list --count ($mode)" '
+		git -c commitGraph.readAncestry=$reads rev-list --count HEAD
+	'
+
+	test_perf "rev-list --count far..HEAD ($mode)" '
+		git -c commitGraph.readAncestry=$reads rev-list --count \
+			refs/ancestry-perf/far..HEAD
+	'
+
+	test_perf "rev-list --left-right --count far...HEAD ($mode)" '
+		git -c commitGraph.readAncestry=$reads rev-list --left-right \
+			--count refs/ancestry-perf/far...HEAD
+	'
+
 	test_perf "for-each-ref ahead-behind ($mode)" '
 		git -c commitGraph.readAncestry=$reads for-each-ref \
 			--format="%(ahead-behind:HEAD)" --stdin <refs

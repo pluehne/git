@@ -10,9 +10,9 @@ struct commit_list;
 struct repository;
 
 /*
- * The commit-graph ancestry store answers ahead-behind and merge-base queries
- * without walking history. It is written along with the commit graph, and
- * keyed to its layers' checksums. See
+ * The commit-graph ancestry store answers ancestor counts, ahead-behind, and
+ * merge-base queries without walking history. It is written along with the
+ * commit graph, and keyed to its layers' checksums. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
  */
 
@@ -63,5 +63,18 @@ int commit_graph_ancestry_ahead_behind(struct repository *r,
 int commit_graph_ancestry_merge_bases(struct repository *r, struct commit *a,
 				      struct commit *b,
 				      struct commit_list **out);
+
+/*
+ * The number of commits reachable from c, or with the symmetric variant the
+ * numbers reachable from only left and only right. Return -1 when the store
+ * cannot answer.
+ */
+int commit_graph_ancestry_count(struct repository *r, struct commit *c,
+				uint32_t *count);
+int commit_graph_ancestry_count_symmetric(struct repository *r,
+					  struct commit *left,
+					  struct commit *right,
+					  uint32_t *left_only,
+					  uint32_t *right_only);
 
 #endif /* COMMIT_GRAPH_ANCESTRY_H */

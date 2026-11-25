@@ -855,7 +855,7 @@ fail:
  */
 static struct ancestry_statistics {
 	intmax_t served, served_live, declined;
-	intmax_t ahead_behind, merge_base;
+	intmax_t count, ahead_behind, merge_base;
 	intmax_t reconstruct_steps, reconstruct_pairs;
 } ancestry_stats;
 static int ancestry_stats_registered;
@@ -869,6 +869,7 @@ static void trace2_ancestry_statistics_atexit(void)
 	jw_object_intmax(&jw, "served_live",
 			 ancestry_stats.served_live);
 	jw_object_intmax(&jw, "declined", ancestry_stats.declined);
+	jw_object_intmax(&jw, "count", ancestry_stats.count);
 	jw_object_intmax(&jw, "ahead_behind", ancestry_stats.ahead_behind);
 	jw_object_intmax(&jw, "merge_base", ancestry_stats.merge_base);
 	jw_object_intmax(&jw, "reconstruct_steps",
@@ -981,6 +982,31 @@ static struct commit_graph_ancestry *ancestry_cover(struct repository *r,
 		return live ? live : store;
 	}
 	return store;
+}
+
+/*
+ * Set *count to the ancestor count of a commit. Returns -1 when the store
+ * cannot answer, so that the caller falls back to a walk.
+ */
+int commit_graph_ancestry_count(struct repository *r, struct commit *c,
+				uint32_t *count)
+{
+	struct commit_graph_ancestry *store = ancestry_cover(r, &c, 1);
+	uint32_t pos;
+
+	if (!store || !ancestry_covers(store, c, &pos)) {
+		if (store)
+			ancestry_declined(r, "count", "uncovered");
+		return -1;
+	}
+	*count = ancestry_count_at(store, pos);
+	if (!*count) {
+		ancestry_declined(r, "count", "reconstruct");
+		return -1;
+	}
+	ancestry_served(&ancestry_stats.count,
+			pos >= ancestry_stored_total(store));
+	return 0;
 }
 
 /* Entry `i` of an index chunk: a walk index and the end of its record. */
@@ -1614,6 +1640,26 @@ int commit_graph_ancestry_ahead_behind(struct repository *r,
 	}
 	for (i = 0; i < counts_nr; i++)
 		ancestry_served(&ancestry_stats.ahead_behind, i < live);
+	return 0;
+}
+
+int commit_graph_ancestry_count_symmetric(struct repository *r,
+					  struct commit *left,
+					  struct commit *right,
+					  uint32_t *left_only,
+					  uint32_t *right_only)
+{
+	struct commit *pair[] = { left, right };
+	struct commit_graph_ancestry *store = ancestry_cover(r, pair, 2);
+	int live;
+
+	if (!store)
+		return -1;
+	live = ancestry_ahead_behind(r, store, left, right, right_only,
+				     left_only);
+	if (live < 0)
+		return -1;
+	ancestry_served(&ancestry_stats.count, live);
 	return 0;
 }
 

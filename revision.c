@@ -4239,6 +4239,32 @@ static int commit_early_ignore(struct rev_info *revs, struct commit *commit)
 	return 0;
 }
 
+int rev_info_counts_all_reachable(const struct rev_info *revs)
+{
+	return !revs->cherry_mark && !revs->cherry_pick &&
+	       !revs->left_only && !revs->right_only &&
+	       !revs->tag_objects && !revs->tree_objects &&
+	       !revs->blob_objects && revs->skip_count <= 0 &&
+	       revs->min_age == (timestamp_t)-1 &&
+	       revs->max_age == (timestamp_t)-1 &&
+	       revs->max_age_as_filter == (timestamp_t)-1 &&
+	       revs->min_parents == 0 && revs->max_parents == -1 &&
+	       !revs->first_parent_only && !revs->exclude_first_parent_only &&
+	       !revs->unpacked && !revs->no_kept_objects &&
+	       !revs->prune_data.nr &&
+	       !revs->grep_filter.pattern_list &&
+	       !revs->grep_filter.header_list &&
+	       !revs->grep_filter.pattern_expression &&
+	       !revs->bisect && !revs->reflog_info &&
+	       !revs->line_level_traverse &&
+	       !revs->ancestry_path && !revs->boundary && !revs->reverse &&
+	       !revs->maximal_only &&
+	       !revs->no_walk && !revs->simplify_merges &&
+	       !revs->simplify_by_decoration && !revs->show_pulls &&
+	       !revs->do_not_die_on_missing_objects &&
+	       !revs->exclude_promisor_objects;
+}
+
 /*
  * Decide whether this commit is shown or ignored.  Keep it a pure
  * predicate: callers such as the commit graph depend on it having no

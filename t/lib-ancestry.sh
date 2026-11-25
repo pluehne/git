@@ -407,8 +407,8 @@ ancestry_live_fired () {
 #
 # Run git with and without commitGraph.readAncestry and require the same
 # output and exit code. Also require that the store answered a query, of
-# <kind> if given (ahead_behind, merge_base), or with --walk that it answered
-# none. The output is left in two-modes.actual.
+# <kind> if given (count, ahead_behind, merge_base), or with --walk that it
+# answered none. The output is left in two-modes.actual.
 ancestry_two_modes () {
 	_op=-gt &&
 	_kind=served &&
@@ -442,6 +442,21 @@ ancestry_two_modes () {
 	test "$_expect_code" = "$_actual_code" &&
 	test_cmp two-modes.expect two-modes.actual &&
 	test "$(ancestry_stat two-modes.tr "$_kind")" $_op 0
+}
+
+# rc_check <0|1> <args...>
+#
+# rev-list --count <args> gives the same count with and without the store,
+# which answers it exactly when the first argument is 1.
+rc_check () {
+	if test "$1" = 1
+	then
+		shift &&
+		ancestry_two_modes --kind=count rev-list --count "$@"
+	else
+		shift &&
+		ancestry_two_modes --walk --kind=count rev-list --count "$@"
+	fi
 }
 
 # mb_check <0|1> <rev> [<rev2>]
@@ -685,4 +700,10 @@ assert_ab_equiv () {
 	shift &&
 	ancestry_two_modes --kind=ahead_behind for-each-ref \
 		--format="%(refname) %(ahead-behind:$_base)" "$@"
+}
+
+# assert_lr_equiv <A> <B>  -> rev-list --count --left-right A...B, with and
+# without the store
+assert_lr_equiv () {
+	ancestry_two_modes --kind=count rev-list --count --left-right "$1...$2"
 }

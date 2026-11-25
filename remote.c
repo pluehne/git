@@ -23,6 +23,7 @@
 #include "string-list.h"
 #include "strvec.h"
 #include "commit-reach.h"
+#include "commit-graph-ancestry.h"
 #include "advice.h"
 #include "connect.h"
 #include "parse-options.h"
@@ -2254,6 +2255,7 @@ static int stat_branch_pair(const char *branch_name, const char *base,
 	struct commit *ours, *theirs;
 	struct rev_info revs;
 	struct strvec argv = STRVEC_INIT;
+	uint32_t ours_only, theirs_only;
 
 	/* Cannot stat if what we used to build on no longer exists */
 	if (refs_read_ref(get_main_ref_store(the_repository), base, &oid))
@@ -2277,6 +2279,14 @@ static int stat_branch_pair(const char *branch_name, const char *base,
 		return 1;
 	if (abf != AHEAD_BEHIND_FULL)
 		BUG("stat_branch_pair: invalid abf '%d'", abf);
+
+	if (commit_graph_ancestry_enabled(the_repository) &&
+	    !commit_graph_ancestry_count_symmetric(the_repository, ours, theirs,
+						   &ours_only, &theirs_only)) {
+		*num_ours = ours_only;
+		*num_theirs = theirs_only;
+		return 1;
+	}
 
 	/* Run "rev-list --left-right ours...theirs" internally... */
 	strvec_push(&argv, ""); /* ignored */

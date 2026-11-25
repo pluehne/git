@@ -1,6 +1,6 @@
 #!/bin/sh
 
-test_description='ancestry-store ahead/behind, with and without the store'
+test_description='ancestry-store ahead/behind and rev-list --left-right, with and without the store'
 
 . ./test-lib.sh
 . "$TEST_DIRECTORY"/lib-chunk.sh
@@ -46,6 +46,31 @@ test_expect_success 'disjoint histories (no common ancestor) ahead/behind' '
 
 test_expect_success 'a batch spanning every topology against one base' '
 	assert_ab_equiv refs/lin/tip refs/lin refs/xx refs/oct refs/dis
+'
+
+test_expect_success 'rev-list --count --left-right equals the walk and fires' '
+	assert_lr_equiv refs/lin/tip refs/xx/t1 &&
+	assert_lr_equiv refs/xx/t1 refs/xx/t2 &&
+	assert_lr_equiv refs/oct/t1 refs/oct/t2 &&
+	assert_lr_equiv refs/dis/t1 refs/dis/t2
+'
+
+test_expect_success 'symmetric-difference edge cases (self, strict ancestor)' '
+	assert_lr_equiv refs/lin/tip refs/lin/tip &&
+	assert_lr_equiv refs/lin/root refs/lin/tip
+'
+
+test_expect_success 'counts against an upstream come from the store' '
+	git branch -f track-xx refs/xx/t1 &&
+	git branch -f up-xx refs/xx/t2 &&
+	git branch --set-upstream-to=up-xx track-xx &&
+	ancestry_two_modes --kind=count for-each-ref \
+		--format="%(refname) %(upstream:track)" refs/heads/track-xx &&
+	test_when_finished "git checkout -q -" &&
+	git checkout -q track-xx &&
+	ancestry_two_modes --kind=count \
+		status --porcelain=v2 --branch --untracked-files=no &&
+	test_grep "^# branch.ab +2 -2" two-modes.actual
 '
 
 test_expect_success 'an un-graphed tip falls back to the walk' '
