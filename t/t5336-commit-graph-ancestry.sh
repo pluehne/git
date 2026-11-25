@@ -78,16 +78,16 @@ test_expect_success 'sibling commits sharing a committer date verify correctly' 
 		GIT_COMMITTER_DATE="@3000 +0000" git merge -q -m cd-m side &&
 		ancestry_write &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 main &&
-		mb_check 1 cd-a &&
-		mb_check 1 cd-b
+		rc_check 1 main &&
+		rc_check 1 cd-a &&
+		rc_check 1 cd-b
 	)
 '
 
 test_expect_success 'read path performs no writes' '
 	find .git -type f | sort >files.before &&
 	cp "$(ancestry_file)" store.before &&
-	mb_check 1 c4 &&
+	rc_check 1 c4 &&
 	find .git -type f | sort >files.after &&
 	test_cmp files.before files.after &&
 	test_cmp store.before "$(ancestry_file)"
@@ -109,11 +109,11 @@ test_expect_success 'unborn HEAD still builds an ancestry store' '
 		ancestry_write &&
 		ancestry_exists &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 u3
+		rc_check 1 u3
 	)
 '
 
-test_expect_success 'merge bases stay correct with HEAD not in the graph' '
+test_expect_success 'count stays correct with HEAD not in the graph' '
 	git init nothead &&
 	(
 		cd nothead &&
@@ -131,11 +131,11 @@ test_expect_success 'merge bases stay correct with HEAD not in the graph' '
 		git commit-graph write --stdin-commits --ancestry --no-progress <in &&
 		ancestry_exists &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 n2
+		rc_check 1 n2
 	)
 '
 
-test_expect_success 'merge bases stay correct with HEAD at an annotated tag' '
+test_expect_success 'count stays correct with HEAD at an annotated tag' '
 	git init taghead &&
 	(
 		cd taghead &&
@@ -149,7 +149,7 @@ test_expect_success 'merge bases stay correct with HEAD at an annotated tag' '
 		ancestry_write 2>err &&
 		ancestry_exists &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 t3
+		rc_check 1 t3
 	)
 '
 
@@ -328,7 +328,7 @@ corrupt_ancestry_setup () {
 ancestry_rejected () {
 	(
 		cd corrupt &&
-		mb_check 0 d4 &&
+		rc_check 0 d4 &&
 		test_grep "\"key\":\"open-failed\",\"value\":\"$2\"" \
 			two-modes.tr &&
 		ancestry_verify_fails "$1"
@@ -447,9 +447,8 @@ test_expect_success 'setup a chain of three stores' '
 chain_rejected () {
 	(
 		cd fault &&
-		git -c commitGraph.readAncestry=false \
-			merge-base --all l3 l2 >expect &&
-		GIT_TRACE2_EVENT="$PWD/chain.tr" git merge-base --all l3 l2 >actual &&
+		git -c commitGraph.readAncestry=false rev-list --count l3 >expect &&
+		GIT_TRACE2_EVENT="$PWD/chain.tr" git rev-list --count l3 >actual &&
 		test_cmp expect actual &&
 		test_grep "\"key\":\"open-failed\",\"value\":\"$2\"" \
 			chain.tr &&
@@ -530,7 +529,7 @@ test_expect_success PERL_TEST_HELPERS 'an empty CCRE chunk declines' '
 	ancestry_fixup_checksum corrupt/.git &&
 	(
 		cd corrupt &&
-		mb_check 0 d4 &&
+		rc_check 0 d4 &&
 		ancestry_verify_fails "ancestor count out of range"
 	)
 '
@@ -550,7 +549,9 @@ test_expect_success PERL_TEST_HELPERS 'a count out of range is declined' '
 		cd corrupt &&
 		# all ones: more ancestors than d1 has commits above it
 		ancestry_corrupt CNTS 0 ff &&
-		mb_check 0 d1 &&
+		rc_check 0 d1 &&
+		ancestry_two_modes --walk --kind=ahead_behind for-each-ref \
+			--format="%(ahead-behind:d4)" refs/tags/d1 &&
 		ancestry_verify_fails "ancestor count out of range"
 	)
 '
@@ -866,7 +867,7 @@ test_expect_success PERL_TEST_HELPERS 'verify rejects walk flags that disagree w
 		set -- $(ancestry_chain_get "$w") &&
 		ancestry_chain_set "$w" "$1" "$2" $(( $3 & 3 )) &&
 		ancestry_fixup_checksum &&
-		mb_check 0 refs/wf/tip &&
+		rc_check 0 refs/wf/tip &&
 		test_grep "\"key\":\"open-failed\",\"value\":\"path-end\"" \
 			two-modes.tr &&
 		ancestry_verify_fails "does not end its walk at a path end" &&
@@ -894,9 +895,9 @@ test_expect_success PERL_TEST_HELPERS 'a checkpoint flag without a checkpoint is
 		set -- $(ancestry_chain_get "$w") &&
 		ancestry_chain_set "$w" "$1" "$2" $(( $3 | 1 )) &&
 		ancestry_fixup_checksum &&
-		ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all refs/fn/tip refs/fn/root &&
-		test_trace2_data ancestry merge-base reconstruct <two-modes.tr
+		ancestry_two_modes --walk --kind=ahead_behind for-each-ref \
+			--format="%(ahead-behind:refs/fn/root)" refs/fn/tip &&
+		test_trace2_data ancestry ahead-behind reconstruct <two-modes.tr
 	)
 '
 
@@ -974,8 +975,8 @@ test_expect_success 'a history over the payload budget is declined' '
 		test_grep "\"key\":\"live-fallback\",\"value\":\"too-wide\"" two-modes.tr &&
 		# A process that needs two live layers tries to build one once.
 		test_env GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=1 \
-			ancestry_two_modes --walk --kind=merge_base \
-			merge-base --octopus main twside2 twside2b &&
+			ancestry_two_modes --walk --kind=count rev-list --count \
+			--left-right main...twside2 &&
 		test "$(grep -c "\"key\":\"live-fallback\"" two-modes.tr)" = 1
 	)
 '
@@ -992,9 +993,9 @@ test_expect_success 'a live layer over a missing commit declines' '
 		test_commit lm4 &&
 		rm -f .git/objects/$(test_oid_to_path $(git rev-parse lm3)) &&
 		test_must_fail git -c commitGraph.readAncestry=false \
-			merge-base --all HEAD lm1 &&
+			rev-list --count HEAD &&
 		test_must_fail env GIT_TRACE2_EVENT="$PWD/lm.tr" \
-			git merge-base --all HEAD lm1 &&
+			git rev-list --count HEAD &&
 		test_grep "\"key\":\"live-fallback\",\"value\":\"unreadable\"" lm.tr
 	)
 '
@@ -1210,12 +1211,30 @@ test_expect_success PERL_TEST_HELPERS 'a checkpoint record of no entries but a p
 			return 1
 		done &&
 		ancestry_write &&
+		for i in 1 2 3 4 5 6 7
+		do
+			for j in 2 3 4 5 6 7 8
+			do
+				test $i -lt $j || continue
+				dag_commit refs/ef/new$i-$j refs/ef/s$i refs/ef/m$j ||
+				return 1
+			done || return 1
+		done &&
 		# zero the entry count of the first FULL checkpoint record, whose
-		# payload stays; merge bases reconstruct through it
+		# payload stays; merge bases reconstruct through it, and so do
+		# live merges their parents
 		ancestry_corrupt FCKD 0 00000000 &&
 		mb_each refs/ef/m8 "refs/ef/s*" &&
 		test_grep "\"key\":\"merge-base\",\"value\":\"reconstruct\"" \
 			mb-each.tr &&
+		git for-each-ref --format="%(refname)" "refs/ef/new*" >new &&
+		while read ref
+		do
+			git -c commitGraph.readAncestry=false \
+				rev-list --count $ref >expect &&
+			git rev-list --count $ref >actual &&
+			test_cmp expect actual || return 1
+		done <new &&
 		ancestry_verify_fails "checkpoint"
 	)
 '
@@ -1258,11 +1277,11 @@ test_expect_success PERL_TEST_HELPERS 'a walk that loops through a merge-delta s
 		ancestry_bits_set JUMP $((2 * i + 1)) $A_PB $merge &&
 		ancestry_fixup_checksum &&
 
-		# the walk from s1 never ends; it declines once it holds more
-		# pairs than a valid walk could, well before it has taken as
-		# many steps as there are commits
-		ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all refs/pb/s1 refs/pb/t20 &&
+		# the walk from s1 never finds t20; it declines once it holds
+		# more pairs than a valid walk could, well before it has taken
+		# as many steps as there are commits
+		ancestry_two_modes --walk --kind=containment \
+			merge-base --is-ancestor refs/pb/t20 refs/pb/s1 &&
 		test $(ancestry_stat two-modes.tr reconstruct_steps) -lt $AH_NUM
 	)
 '
@@ -1331,7 +1350,9 @@ test_expect_success PERL_TEST_HELPERS 'verify rejects an unsorted checkpoint ind
 		test "$AH_NDELTA" -ge 2 &&
 		# Readers do not check the order, but must stay in bounds.
 		ancestry_corrupt DCKI 8 00000000 &&
-		mb_each --no-compare refs/ix/root refs/ix &&
+		git for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/ix/root)" \
+			refs/ix &&
 		ancestry_verify_fails "checkpoint index invalid"
 	)
 '
@@ -1367,21 +1388,42 @@ test_expect_success PERL_TEST_HELPERS 'a wrong chain positions slot makes merge-
 	)
 '
 
-test_expect_success PERL_TEST_HELPERS 'a walk index out of range makes merge-base fall back' '
+test_expect_success PERL_TEST_HELPERS 'a walk index out of range makes containment fall back' '
 	git init walkcorrupt &&
 	(
 		cd walkcorrupt &&
 		dag_linear wc 8 &&
 		ancestry_write &&
-		# c6 has no chain entry now.
+		# c6 is not reachable from c3, but has no chain entry now.
 		ancestry_widths &&
 		ancestry_bits_set WALK $(ancestry_graph_pos refs/wc/c6) "$A_PB" \
 			$(( (1 << A_PB) - 1 )) &&
 		ancestry_fixup_checksum &&
-		ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all refs/wc/c6 refs/wc/c3 &&
-		test_trace2_data ancestry merge-base reconstruct <two-modes.tr &&
-		mb_check 1 refs/wc/c5 refs/wc/c3
+		# a reachable tip after the failing one gets the answer of the walk
+		git update-ref refs/wc/zz refs/wc/c1 &&
+		git update-ref -d refs/wc/c1 &&
+		ancestry_two_modes for-each-ref --merged=refs/wc/c3 refs/wc/ &&
+		test_trace2_data ancestry containment reconstruct <two-modes.tr
+	)
+'
+
+test_expect_success PERL_TEST_HELPERS 'a reachable tip the store cannot place takes the walk' '
+	git init walkside &&
+	(
+		cd walkside &&
+		dag_linear ws 4 &&
+		dag_commit refs/ws/s1 refs/ws/c1 &&
+		dag_commit refs/ws/m refs/ws/c3 refs/ws/s1 &&
+		ancestry_write &&
+		# m reaches s1 through its merge-delta, without the walk entry
+		# of s1, which now points nowhere.
+		ancestry_widths &&
+		ancestry_bits_set WALK $(ancestry_graph_pos refs/ws/s1) "$A_PB" \
+			$(( (1 << A_PB) - 1 )) &&
+		ancestry_fixup_checksum &&
+		ancestry_two_modes for-each-ref --merged=refs/ws/m refs/ws/ &&
+		test_grep "refs/ws/s1" two-modes.actual &&
+		test_trace2_data ancestry containment reconstruct <two-modes.tr
 	)
 '
 
@@ -1395,9 +1437,9 @@ test_expect_success PERL_TEST_HELPERS 'a merge-delta span outside its chunk fall
 		# End the first payload past the chunk, which also makes the
 		# second start after it ends.
 		ancestry_corrupt MDLI 4 ffffffff &&
-		mb_each --walk refs/heads/main refs/heads &&
-		test_grep "\"key\":\"merge-base\",\"value\":\"reconstruct\"" \
-			mb-each.tr &&
+		ancestry_two_modes --walk for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/heads/main)" refs/heads &&
+		test_trace2_data ancestry ahead-behind reconstruct <two-modes.tr &&
 		ancestry_verify_fails "merge-delta index invalid at entry 0"
 	)
 '
@@ -1410,7 +1452,9 @@ test_expect_success PERL_TEST_HELPERS 'verify rejects an unsorted merge-delta in
 		test "$AH_NUM_MERGE_DELTAS" = 2 &&
 		# Readers do not check the order, but must stay in bounds.
 		ancestry_corrupt MDLI 8 00000000 &&
-		mb_each --no-compare refs/heads/main refs/heads &&
+		git for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/heads/main)" \
+			refs/heads &&
 		ancestry_verify_fails "merge-delta index invalid at entry 1"
 	)
 '
@@ -1454,13 +1498,18 @@ test_expect_success PERL_TEST_HELPERS 'a wrapping key gap is rejected, not folde
 		# Rewrite the record in place as a two-pair FULL vector, chain 3
 		# and then a five-byte varint gap that wraps the second key to
 		# chain 0. Folding it with another vector would write out of
-		# bounds, so readers decline.
+		# bounds, so readers decline, and so do single ancestor checks
+		# that do not find the ancestor before the wrap.
 		corrupt_chunk_file "$(ancestry_file)" FCKD "$off" 00000002 &&
 		ancestry_corrupt FCKD $(( off + 4 )) 03018efefefe7c01 &&
+		ancestry_two_modes --walk --kind=containment for-each-ref \
+			--merged=main --merged=refs/uw/r2 refs/heads &&
 		for r in side refs/uw/r2 refs/uw/r3
 		do
 			ancestry_two_modes --walk --kind=merge_base \
-				merge-base --all main $r || exit 1
+				merge-base --all main $r &&
+			ancestry_two_modes --walk --kind=containment \
+				merge-base --is-ancestor $r main || exit 1
 		done &&
 		ancestry_verify_fails "checkpoint vector malformed"
 	)
@@ -1498,8 +1547,8 @@ test_expect_success PERL_TEST_HELPERS 'a checkpoint record longer than its count
 		corrupt_chunk_file "$(ancestry_file)" FCKD "$off" \
 			$(printf "%08x" $(( count - 1 ))) &&
 		ancestry_fixup_checksum &&
-		ancestry_two_modes --walk --kind=merge_base \
-			merge-base --all main side &&
+		ancestry_two_modes --walk --kind=ahead_behind for-each-ref \
+			--format="%(ahead-behind:side)" refs/heads/main &&
 		ancestry_verify_fails "checkpoint vector malformed"
 	)
 '
@@ -1597,7 +1646,7 @@ test_expect_success 'a new split layer without --ancestry is served from a live 
 	(
 		cd splitrepo &&
 		# a live layer covers the new graph layer, and the answer is exact
-		mb_check 1 s4 s3 &&
+		rc_check 1 s4 &&
 		ancestry_live_fired two-modes.tr
 	)
 '
@@ -1621,11 +1670,11 @@ test_expect_success 'rebuilding the ancestry store restores the fast path' '
 	(
 		cd splitrepo &&
 		# A full rewrite (the path git gc / maintenance takes) re-keys the
-		# ancestry store to the current graph and serves every commit.
+		# ancestry store to the current graph and restores the count fast path.
 		git commit-graph write --reachable --ancestry --no-progress &&
 		git commit-graph verify --ancestry 2>err &&
 		test_must_be_empty err &&
-		mb_check 1 s4 s3
+		rc_check 1 HEAD
 	)
 '
 
@@ -1648,7 +1697,7 @@ test_expect_success 'a no-op --split --ancestry rebuild refreshes a stale ancest
 		git commit-graph write --reachable --split=no-merge --ancestry --no-progress &&
 		git commit-graph verify --ancestry 2>err &&
 		test_must_be_empty err &&
-		mb_check 1 HEAD
+		rc_check 1 HEAD
 	)
 '
 
@@ -1733,11 +1782,11 @@ test_expect_success 'later writes and gc keep the ancestry store' '
 		test_commit gc3 &&
 		git commit-graph write --reachable --no-progress &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 gc3 &&
+		rc_check 1 gc3 &&
 		test_commit gc4 &&
 		git gc &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 gc4
+		rc_check 1 gc4
 	)
 '
 
@@ -1746,7 +1795,7 @@ test_expect_success 'a --no-ancestry write leaves an existing ancestry store sta
 		cd gcrepo &&
 		test_commit gc5 &&
 		git commit-graph write --reachable --no-ancestry --no-progress &&
-		mb_check 0 gc5 &&
+		rc_check 0 gc5 &&
 		# with no store left, plain writes write none
 		rm -f $graphdir/*.ancestry &&
 		git commit-graph write --reachable --no-progress &&
@@ -1830,7 +1879,7 @@ test_expect_success '--changed-paths --ancestry builds and verifies' '
 		test_commit cp3 &&
 		git commit-graph write --reachable --changed-paths --no-ancestry \
 			--no-progress &&
-		mb_check 0 cp3
+		rc_check 0 cp3
 	)
 '
 
@@ -1847,7 +1896,7 @@ test_expect_success 'a shallow clone with no commit-graph stays on the classic w
 	(
 		cd shallowclone &&
 		! ancestry_exists &&
-		mb_check 0 HEAD
+		rc_check 0 HEAD
 	)
 '
 
@@ -1883,6 +1932,15 @@ test_expect_success 'a deep history serves merge bases across checkpoints' '
 	)
 '
 
+test_expect_success 'a deep history counts tips across checkpoints' '
+	(
+		cd deepspine &&
+		rc_check 1 main &&
+		rc_check 1 side &&
+		rc_check 1 HEAD
+	)
+'
+
 # --- incremental delta builds -------------------------------------------------
 #
 # On a split commit-graph whose base layers already have ancestry files, an
@@ -1911,14 +1969,14 @@ test_expect_success 'an incremental append delta-builds the top layer' '
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		test_line_count = 2 "$graphdir/commit-graph-chain" &&
 		git commit-graph verify --ancestry &&
-		# every commit still resolves exactly via the fast path
-		mb_check 1 HEAD &&
-		mb_check 1 side &&
-		mb_check 1 i1
+		# every commit still counts exactly via the fast path
+		rc_check 1 HEAD &&
+		rc_check 1 side &&
+		rc_check 1 i1
 	)
 '
 
-test_expect_success 'a delta-built ancestry store answers as a full rebuild does' '
+test_expect_success 'a delta-built ancestry store counts identically to a full rebuild' '
 	(
 		cd incr &&
 		assert_delta_matches_full --split=no-merge
@@ -1972,8 +2030,8 @@ test_expect_success 'an octopus merge in the delta is counted exactly' '
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		git commit-graph verify --ancestry &&
 		assert_delta_matches_full --split=no-merge &&
-		mb_check 1 "$octo" &&
-		mb_check 1 HEAD
+		rc_check 1 "$octo" &&
+		rc_check 1 HEAD
 	)
 '
 
@@ -1997,11 +2055,11 @@ test_expect_success 'a missing base layer ancestry file falls back, then engages
 		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD
+		rc_check 1 HEAD
 	)
 '
 
-test_expect_success 'a deep chain delta-builds each append and serves across layers' '
+test_expect_success 'a deep chain delta-builds each append and counts across layers' '
 	git init incr-deep &&
 	(
 		cd incr-deep &&
@@ -2026,11 +2084,11 @@ test_expect_success 'a deep chain delta-builds each append and serves across lay
 		test_grep ! -v delta paths &&
 		test_line_count = 4 "$graphdir/commit-graph-chain" &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD &&
-		mb_check 1 d1 &&
-		mb_check 1 br1 &&
-		mb_check 1 br2 &&
-		mb_check 1 br3
+		rc_check 1 HEAD &&
+		rc_check 1 d1 &&
+		rc_check 1 br1 &&
+		rc_check 1 br2 &&
+		rc_check 1 br3
 	)
 '
 
@@ -2066,8 +2124,8 @@ test_expect_success 'merging graph layers rebuilds the merged span only' '
 		test "$(ancestry_build_path "$PWD/w1.tr")" = delta &&
 		ancestry_stores_in_chain &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD &&
-		mb_check 1 side &&
+		rc_check 1 HEAD &&
+		rc_check 1 side &&
 		# Now every layer merges into one, with no store below it.
 		test_commit_bulk --id=more 5 &&
 		ancestry_write_trace "$PWD/w2.tr" --split &&
@@ -2076,8 +2134,8 @@ test_expect_success 'merging graph layers rebuilds the merged span only' '
 		ancestry_stores_in_chain &&
 		test_line_count = 1 stores &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD &&
-		mb_check 1 side
+		rc_check 1 HEAD &&
+		rc_check 1 side
 	)
 '
 
@@ -2097,7 +2155,7 @@ test_expect_success '--split=replace rebuilds the store and expires the old ones
 		ancestry_stores_in_chain &&
 		test_line_count = 1 stores &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD
+		rc_check 1 HEAD
 	)
 '
 
@@ -2117,12 +2175,12 @@ test_expect_success 'a merged-away layer keeps its store until its graph expires
 		test_path_is_file $graphdir/graph-$old.graph &&
 		test_path_is_file $graphdir/graph-$old.ancestry &&
 		git commit-graph verify --ancestry &&
-		mb_check 1 HEAD &&
+		rc_check 1 HEAD &&
 		test_commit four &&
 		ancestry_write --split &&
 		test_path_is_missing $graphdir/graph-$old.graph &&
 		test_path_is_missing $graphdir/graph-$old.ancestry &&
-		mb_check 1 HEAD
+		rc_check 1 HEAD
 	)
 '
 
@@ -2162,11 +2220,11 @@ test_expect_success 'a delta with several merges (incl. criss-cross) matches a f
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		git commit-graph verify --ancestry &&
 		assert_delta_matches_full --split=no-merge &&
-		# exact answers across the criss-cross and the deep merge
-		mb_check 1 mm &&
-		mb_check 1 mr &&
-		mb_check 1 ml &&
-		mb_check 1 main
+		# exact counts across the criss-cross and the deep merge
+		rc_check 1 mm &&
+		rc_check 1 mr &&
+		rc_check 1 ml &&
+		rc_check 1 main
 	)
 '
 
@@ -2183,7 +2241,7 @@ test_expect_success 'a write that adds no commits rebuilds a missing store' '
 		git commit-graph write --stdin-commits --split=no-merge \
 			--ancestry --no-progress </dev/null &&
 		ancestry_exists &&
-		mb_check 1 HEAD
+		rc_check 1 HEAD
 	)
 '
 
@@ -2219,7 +2277,7 @@ test_expect_success 'a delta merge of a base branch past a checkpoint counts exa
 			ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
 			test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 			GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
-			mb_check 1 HEAD
+			rc_check 1 HEAD
 		) || return 1
 	done
 '
@@ -2253,7 +2311,7 @@ test_expect_success 'a delta merge of a new branch on a base merge counts exactl
 		ancestry_write_trace "$PWD/w2.tr" --split=no-merge &&
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		assert_delta_matches_full --split=no-merge &&
-		mb_check 1 main
+		rc_check 1 main
 	)
 '
 
@@ -2286,10 +2344,10 @@ test_expect_success 'a delta merge of a long-lived base branch counts exactly' '
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		git commit-graph verify --ancestry &&
 		assert_delta_matches_full --split=no-merge &&
-		# exact answers across the merge and the deep, ref-pinned merge base
-		mb_check 1 main &&
-		mb_check 1 b1 &&
-		mb_check 1 feat
+		# exact counts across the merge and the deep, ref-pinned merge base
+		rc_check 1 main &&
+		rc_check 1 b1 &&
+		rc_check 1 feat
 	)
 '
 
@@ -2321,9 +2379,9 @@ test_expect_success 'an octopus with distinct parent merge bases counts exactly'
 		test "$(ancestry_build_path "$PWD/w2.tr")" = delta &&
 		git commit-graph verify --ancestry &&
 		assert_delta_matches_full --split=no-merge &&
-		mb_check 1 "$octo" &&
-		mb_check 1 ba &&
-		mb_check 1 bb
+		rc_check 1 "$octo" &&
+		rc_check 1 ba &&
+		rc_check 1 bb
 	)
 '
 
@@ -2516,7 +2574,7 @@ test_expect_success 'layers keep their own checkpoint spacing across a chain' '
 		test "$(ancestry_layer_field 8 4 "" "$graphdir/graph-$base_graph.ancestry")" = 1 &&
 		test "$(ancestry_layer_field 8 4 "" "$graphdir/graph-$tip_graph.ancestry")" = 4 &&
 		GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
-		mb_check 1 HEAD &&
+		rc_check 1 HEAD &&
 		assert_delta_matches_full --split=no-merge
 	)
 '
@@ -2607,8 +2665,9 @@ test_expect_success PERL_TEST_HELPERS 'a delta checkpoint may delta against a ch
 		ancestry_fixup_checksum &&
 
 		git commit-graph verify --ancestry &&
-		mb_each --served refs/xd/s2 "refs/xd/m*" &&
-		test_grep ! "\"declined\":[1-9]" mb-each.tr
+		ancestry_two_modes --kind=ahead_behind for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/xd/s2)" "refs/xd/m*" &&
+		test "$(ancestry_stat two-modes.tr declined)" = 0
 	)
 '
 
@@ -2652,7 +2711,7 @@ test_expect_success 'a store without the positions chunk is rejected' '
 		ancestry_fixup_checksum &&
 		test -z "$(ancestry_toc_entry CPOS)" &&
 		ancestry_two_modes --walk --kind=merge_base merge-base side HEAD &&
-		mb_check 0 HEAD &&
+		rc_check 0 HEAD &&
 		ancestry_verify_fails "chunk of the wrong size"
 	)
 '
@@ -2743,7 +2802,13 @@ test_expect_success 'a missing tip layer ancestry store leaves the base serving'
 		tip=$(tail -n 1 $graphdir/commit-graph-chain) &&
 		rm -f "$graphdir/graph-$tip.ancestry" &&
 		mb_check 1 p2 p1 &&
-		mb_check 0 p3 p1
+		mb_check 0 p3 p1 &&
+		rc_check 1 p2 &&
+		rc_check 0 p3 &&
+		# an ahead-behind batch with a pair above the boundary walks
+		# as a whole, and stays exact
+		ancestry_two_modes --walk for-each-ref \
+			--format="%(objectname) %(ahead-behind:p1)"
 	)
 '
 
@@ -2890,7 +2955,7 @@ test_expect_success 'commitGraph.ancestryCheckpointSpacing sets the checkpoint s
 			commit-graph write --reachable --ancestry --no-progress &&
 		ancestry_header &&
 		test "$AH_K" = 8 &&
-		mb_each --served refs/cs/tip refs/cs &&
+		assert_ab_equiv refs/cs/root refs/cs &&
 		# ... and a nonsensical value falls back to the default
 		rm -f "$(ancestry_file)" &&
 		git -c commitGraph.ancestryCheckpointSpacing=0 \
@@ -2916,8 +2981,8 @@ test_expect_success 'delta-coded checkpoints serve and verify under tiny spacing
 		ancestry_header &&
 		test "$AH_NCK" -gt 4 &&
 		git commit-graph verify --ancestry &&
-		mb_each --served refs/dc/tip refs/dc &&
-		mb_each --served refs/dc/c5 refs/dc &&
+		assert_lr_equiv refs/dc/c5 refs/dc/tip &&
+		assert_ab_equiv refs/dc/root refs/dc &&
 		ancestry_two_modes --kind=merge_base \
 			merge-base --all refs/dx/t1 refs/dx/t2
 	)
@@ -2955,7 +3020,8 @@ test_expect_success 'a fork serves purely from the alternate store' '
 	git -C fork1 update-ref refs/heads/side "$side_oid" &&
 	(
 		cd fork1 &&
-		mb_each --served refs/heads/trunk refs/heads
+		ancestry_two_modes for-each-ref \
+			--format="%(refname) %(ahead-behind:refs/heads/trunk)" refs/heads
 	)
 '
 
@@ -2983,7 +3049,7 @@ test_expect_success 'a write to another object directory keys the store to its g
 	git -C od-shared commit-graph verify --ancestry &&
 	(
 		cd od-shared &&
-		mb_check 1 HEAD
+		ancestry_two_modes --kind=count rev-list --count HEAD
 	)
 '
 
@@ -3041,10 +3107,10 @@ test_expect_success 'a fork writes no store for its alternate'"'"'s layers' '
 			--no-progress 2>err &&
 		test_must_be_empty err &&
 		test_path_is_missing $graphdir &&
-		mb_check 0 main &&
+		rc_check 0 main &&
 		git -C ../shared2 commit-graph write --reachable --split \
 			--ancestry --no-progress &&
-		mb_check 1 main &&
+		rc_check 1 main &&
 		# a commit of its own makes the same run write
 		git config maintenance.auto false &&
 		test_commit f1 &&
@@ -3077,7 +3143,7 @@ test_expect_success 'boundary discovery delta-builds over an alternate base stor
 		test "$(ancestry_build_path alt3.tr)" = delta &&
 		git commit-graph verify --ancestry &&
 		# the READ must assemble the cross-source chain, not fall back
-		mb_check 1 main
+		rc_check 1 main
 	)
 '
 
@@ -3093,6 +3159,13 @@ test_expect_success PERL_TEST_HELPERS 'payload keys that do not ascend are decli
 		ancestry_verify_fails "checkpoint vector malformed" &&
 		for a in $(git for-each-ref --format="%(refname)" refs/rd/)
 		do
+			git -c commitGraph.readAncestry=false for-each-ref \
+				--format="%(refname) %(ahead-behind:$a)" refs/rd/ \
+				>expect &&
+			GIT_TRACE2_EVENT="$PWD/keyorder.tr" git for-each-ref \
+				--format="%(refname) %(ahead-behind:$a)" refs/rd/ \
+				>actual &&
+			test_cmp expect actual &&
 			git -c commitGraph.readAncestry=false \
 				merge-base --all $a HEAD >expect &&
 			GIT_TRACE2_EVENT="$PWD/keyorder.tr" \

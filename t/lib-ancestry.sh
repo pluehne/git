@@ -38,40 +38,37 @@ ancestry_build_path () {
 	fi
 }
 
-# ancestry_values  -> emit "<oid> <oid> <merge bases>" for every pair of refs
-# via the fast path. Delta-built stores are not byte-identical to full
-# rebuilds, so compare their answers instead.
+# ancestry_values  -> emit "<oid> <count>" for every ref via the fast path.
+# Delta-built stores are not byte-identical to full rebuilds, so compare their
+# values instead.
 ancestry_values () {
 	git for-each-ref --format='%(objectname)' >values.refs &&
-	for _a in $(cat values.refs)
+	while read oid
 	do
-		for _b in $(cat values.refs)
-		do
-			_bases=$(git merge-base --all $_a $_b | sort) &&
-			echo $_a $_b $_bases || return 1
-		done || return 1
-	done
+		count=$(git rev-list --count "$oid") &&
+		echo "$oid $count" || return 1
+	done <values.refs
 }
 
 # assert_delta_matches_full [write-args...]
 #
 # The store in the current repo was just delta-built; require that it
-# verifies down to every reconstructed vector, that it answers as a forced
-# full rebuild of the same graph does, and that both serve the merge bases
-# of the first ref and every ref as the walk computes them.
+# verifies down to every reconstructed vector, that its values match a forced
+# full rebuild of the same graph, and that both serve ahead-behind against the
+# first ref as the walk computes it.
 assert_delta_matches_full () {
 	rm -f "$PWD/adf.tr" &&
 	GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 \
 		git commit-graph verify --ancestry &&
 	ancestry_values >delta.vals &&
 	_base=$(head -n 1 values.refs) &&
-	mb_each --served "$_base" refs/ &&
+	assert_ab_equiv "$_base" &&
 	rm -f .git/objects/info/commit-graphs/*.ancestry &&
 	ancestry_write_trace "$PWD/adf.tr" "$@" &&
 	test "$(ancestry_build_path "$PWD/adf.tr")" = full &&
 	ancestry_values >full.vals &&
 	test_cmp delta.vals full.vals &&
-	mb_each --served "$_base" refs/
+	assert_ab_equiv "$_base"
 }
 
 # --- ancestry store (per-layer graph-<oid>.ancestry, "CGAN") -----------------

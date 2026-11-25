@@ -184,4 +184,40 @@ test_expect_success 'storage-location filters decline (--unpacked, --no-kept-obj
 	rc_check 0 --no-kept-objects HEAD
 '
 
+test_expect_success 'counts under clock skew are exact' '
+	# R lies below X, but the path from X to R goes through A1..A8, all
+	# dated long before R: a date-ordered walk of x..main reaches R from
+	# Q, and stops before the exclusion from X does, so it counts R, too.
+	git init -b main skewcount &&
+	(
+		cd skewcount &&
+		echo r >f &&
+		echo x >g &&
+		git add f g &&
+		GIT_COMMITTER_DATE="@100 +0000" git commit -m R &&
+		git checkout -b x &&
+		for i in 1 2 3 4 5 6 7 8
+		do
+			echo a$i >g &&
+			GIT_COMMITTER_DATE="@$((10 + i)) +0000" \
+				git commit -am A$i || return 1
+		done &&
+		echo x2 >g &&
+		GIT_COMMITTER_DATE="@300 +0000" git commit -am X &&
+		git checkout main &&
+		echo q >f &&
+		GIT_COMMITTER_DATE="@200 +0000" git commit -am Q &&
+		echo y >g &&
+		GIT_COMMITTER_DATE="@400 +0000" git commit -am Y &&
+		ancestry_write &&
+		GIT_TRACE2_EVENT="$PWD/skew.tr" git rev-list --count x..main >actual &&
+		echo 2 >expect &&
+		test_cmp expect actual &&
+		test "$(ancestry_stat skew.tr count)" = 1 &&
+		rc_check 1 --left-right x...main &&
+		printf "9\t2\n" >expect &&
+		test_cmp expect two-modes.actual
+	)
+'
+
 test_done

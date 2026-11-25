@@ -166,4 +166,124 @@ test_expect_success 'served refs before a declining ref are not double-counted' 
 	)
 '
 
+test_expect_success PERL_TEST_HELPERS 'a bad ancestry checkpoint offset is rejected, not read out of bounds' '
+	test_when_finished "rm -rf corrupt" &&
+	git init corrupt &&
+	(
+		cd corrupt &&
+		git config commitGraph.ancestryCheckpointSpacing 2 &&
+		dag_linear cc 6 &&
+		ancestry_write &&
+		git commit-graph verify --ancestry &&
+		# Corrupt the end offset of checkpoint 0 (the 4 bytes after its
+		# walk index) to a wild value. The reader must reject the span
+		# when it looks the checkpoint up, and fall back -- a bad offset
+		# that slipped through would be an out-of-bounds read here.
+		corrupt_chunk_file "$(ancestry_file)" FCKI 4 ffffffff &&
+		ancestry_fixup_checksum &&
+		ancestry_two_modes --walk for-each-ref \
+			--format="%(ahead-behind:refs/cc/root)" refs/cc/tip
+	)
+'
+
+test_expect_success 'paranoid commit lookups use a stale store for commits that exist' '
+	git init paranoid &&
+	(
+		cd paranoid &&
+		test_commit p1 &&
+		test_commit p2 &&
+		git checkout -q -b gone &&
+		test_commit gone &&
+		gone=$(git rev-parse gone) &&
+		git checkout -q - &&
+		test_commit p3 &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		# The commit graph and the store still list the deleted commit.
+		git branch -D gone &&
+		git tag -d gone &&
+		rm .git/objects/$(test_oid_to_path $gone) &&
+		GIT_COMMIT_GRAPH_PARANOIA=true &&
+		export GIT_COMMIT_GRAPH_PARANOIA &&
+		ancestry_two_modes --kind=containment merge-base --is-ancestor p1 p3 &&
+		ancestry_two_modes for-each-ref --format="%(ahead-behind:p1)" refs/tags
+	)
+'
+
+test_expect_success 'a tip pushed after the store write is served from a live layer' '
+	git checkout -q -b fr-tip refs/lin/tip &&
+	test_commit fr-one &&
+	test_commit fr-two &&
+	ancestry_two_modes for-each-ref \
+		--format="%(ahead-behind:refs/lin/root)" refs/heads/fr-tip &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'one process builds one live layer, then leaves the walk to answer' '
+	git init livestack &&
+	(
+		cd livestack &&
+		test_commit base &&
+		git commit-graph write --reachable --ancestry --no-progress &&
+		git update-ref refs/x/one base &&
+		git update-ref refs/x/two base &&
+		git branch one base &&
+		git branch two base &&
+		git checkout -q one &&
+		test_commit one &&
+		git checkout -q two &&
+		test_commit two &&
+		# fetch checks each updated ref for a fast-forward on its own
+		GIT_TRACE2_EVENT="$PWD/f.tr" git fetch --no-auto-gc --dry-run \
+			--no-write-fetch-head . "+refs/heads/*:refs/x/*" &&
+		test "$(ancestry_stat f.tr served_live)" = 1 &&
+		test "$(ancestry_stat f.tr declined)" = 1
+	)
+'
+
+test_expect_success 'a base pushed after the store write is served from a live layer' '
+	ancestry_two_modes for-each-ref \
+		--format="%(ahead-behind:refs/heads/fr-tip)" refs/lin/root &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'two uncovered endpoints count exactly' '
+	git checkout -q -b fr-other refs/lin/c2 &&
+	test_commit fr-three &&
+	ancestry_two_modes for-each-ref \
+		--format="%(ahead-behind:refs/heads/fr-tip)" refs/heads/fr-other &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'a live layer over its limit falls back to the walk' '
+	ancestry_two_modes --walk -c commitGraph.ancestryLiveLimit=1 \
+		for-each-ref --format="%(ahead-behind:refs/lin/root)" \
+		refs/heads/fr-tip
+'
+
+test_expect_success 'the live layer limit counts uncovered tips' '
+	git branch -f fr-left refs/lin/tip &&
+	git branch -f fr-right refs/lin/tip &&
+	git checkout -q fr-left &&
+	test_commit fr-left-one &&
+	git checkout -q fr-right &&
+	test_commit fr-right-one &&
+	ancestry_two_modes --walk -c commitGraph.ancestryLiveLimit=1 \
+		for-each-ref --format="%(ahead-behind:refs/lin/root)" \
+		refs/heads/fr-left refs/heads/fr-right &&
+	ancestry_two_modes -c commitGraph.ancestryLiveLimit=2 \
+		for-each-ref --format="%(ahead-behind:refs/lin/root)" \
+		refs/heads/fr-left refs/heads/fr-right &&
+	ancestry_live_fired two-modes.tr
+'
+
+test_expect_success 'trace2 reports store statistics' '
+	git for-each-ref refs/lin >refs &&
+	served=$(( $(wc -l <refs) )) &&
+	GIT_TRACE2_EVENT="$PWD/stats.tr" git for-each-ref \
+		--format="%(ahead-behind:refs/lin/root)" refs/lin &&
+	test "$(ancestry_stat stats.tr served)" = "$served" &&
+	test "$(ancestry_stat stats.tr ahead_behind)" = "$served" &&
+	test "$(ancestry_stat stats.tr declined)" = 0
+'
+
 test_done
