@@ -23,6 +23,10 @@ and any other one to the `--base` commit. All pairs are counted in one
 walk, which makes this faster than one `git rev-list --count
 --left-right` per tip when there are many of them.
 
+With `commitGraph.readAncestry` enabled, the counts come from the
+commit-graph ancestry store where possible (see
+linkgit:git-commit-graph[1]).
+
 This command is experimental. Its interface may change, and it may be
 removed in favor of the `%(ahead-behind:<committish>)` atom of
 linkgit:git-for-each-ref[1].

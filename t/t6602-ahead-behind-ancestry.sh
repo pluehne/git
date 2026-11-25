@@ -288,4 +288,24 @@ test_expect_success 'trace2 reports store statistics' '
 	test "$(ancestry_stat stats.tr declined)" = 0
 '
 
+test_expect_success 'git ahead-behind compares to HEAD by default' '
+	git init ab-default &&
+	(
+		cd ab-default &&
+		git checkout -q -b main &&
+		test_commit d1 &&
+		test_commit d2 &&
+		git checkout -q -b topic d1 &&
+		test_commit d3 &&
+		git checkout -q main &&
+		ancestry_write &&
+		cat >expect <<-\EOF &&
+		topic 1 1
+		d2 0 0
+		EOF
+		ancestry_two_modes --kind=ahead_behind ahead-behind topic d2 &&
+		test_cmp expect two-modes.actual
+	)
+'
+
 test_done

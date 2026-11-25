@@ -1259,7 +1259,7 @@ test_ahead_behind () {
 		commit-1-5 0 4
 		commit-1-8 0 1
 		EOF
-		run_all_modes git ahead-behind --base=commit-1-9 \
+		run_served_modes git ahead-behind --base=commit-1-9 \
 			--stdin
 	'
 
@@ -1276,7 +1276,7 @@ test_ahead_behind () {
 		commit-4-2 0 17
 		commit-4-4 0 9
 		EOF
-		run_all_modes git ahead-behind --base=commit-5-5 \
+		run_served_modes git ahead-behind --base=commit-5-5 \
 			--stdin
 	'
 
@@ -1293,7 +1293,7 @@ test_ahead_behind () {
 		commit-4-8 8 30
 		commit-9-9 27 0
 		EOF
-		run_all_modes git ahead-behind --base=commit-9-6 \
+		run_served_modes git ahead-behind --base=commit-9-6 \
 			--stdin
 	'
 
@@ -1308,7 +1308,7 @@ test_ahead_behind () {
 		commit-4-8 16 16
 		commit-9-9 49 0
 		EOF
-		run_all_modes git ahead-behind --base=commit-8-4 \
+		run_served_modes git ahead-behind --base=commit-8-4 \
 			--stdin
 	'
 
@@ -1318,12 +1318,12 @@ test_ahead_behind () {
 		commit-1-1 0 24
 		commit-4-8 8 30
 		EOF
-		run_all_modes git ahead-behind \
+		run_served_modes git ahead-behind \
 			commit-5-5..commit-1-1 commit-9-6..commit-4-8 &&
 		cat >expect <<-\EOF &&
 		commit-5-5 commit-1-1
 		EOF
-		run_all_modes git ahead-behind --contains \
+		run_served_modes git ahead-behind --contains \
 			commit-5-5..commit-1-1 commit-5-5..commit-9-9
 	'
 }
@@ -1343,7 +1343,7 @@ test_ahead_behind_contains () {
 		commit-5-5 commit-4-2
 		commit-5-5 commit-4-4
 		EOF
-		run_all_modes git ahead-behind --contains --base=commit-5-5 \
+		run_served_modes git ahead-behind --contains --base=commit-5-5 \
 			--stdin
 	'
 
@@ -1358,7 +1358,7 @@ test_ahead_behind_contains () {
 		commit-9-6 commit-1-1
 		commit-9-6 commit-5-3
 		EOF
-		run_all_modes git ahead-behind --contains --base=commit-9-6 \
+		run_served_modes git ahead-behind --contains --base=commit-9-6 \
 			--stdin
 	'
 
@@ -1373,7 +1373,7 @@ test_ahead_behind_contains () {
 		commit-9-6 commit-5-3
 		commit-9-6 commit-1-1
 		EOF
-		run_all_modes git ahead-behind --contains --base=commit-9-6 \
+		run_served_modes git ahead-behind --contains --base=commit-9-6 \
 			--stdin
 	'
 
@@ -1384,7 +1384,7 @@ test_ahead_behind_contains () {
 		commit-9-9
 		EOF
 		>expect &&
-		run_all_modes git ahead-behind --contains --base=commit-8-4 \
+		run_served_modes git ahead-behind --contains --base=commit-8-4 \
 			--stdin
 	'
 }
