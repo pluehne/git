@@ -399,6 +399,12 @@ commit-graph write to compute and write changed path Bloom filters for
 every 'git commit-graph write', as if the `--changed-paths` option was
 passed in.
 
+GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=<boolean>, when true, makes
+'git commit-graph verify --ancestry' re-derive every commit's ancestry
+vector from its checkpoints and merge-deltas and cross-check it against
+the stored ancestor counts and its parents' vectors -- the expensive
+full-reconstruction mode.
+
 GIT_TEST_COMMIT_GRAPH_ANCESTRY_PAYLOAD_BUDGET=<n> makes ancestry store
 builds give up as too wide once their checkpoints and merge-deltas
 exceed <n> bytes.

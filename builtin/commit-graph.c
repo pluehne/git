@@ -16,7 +16,7 @@
 #include "trace2.h"
 
 #define BUILTIN_COMMIT_GRAPH_VERIFY_USAGE \
-	N_("git commit-graph verify [--object-dir <dir>] [--shallow] [--[no-]progress]")
+	N_("git commit-graph verify [--object-dir <dir>] [--shallow] [--ancestry] [--[no-]progress]")
 
 #define BUILTIN_COMMIT_GRAPH_WRITE_USAGE \
 	N_("git commit-graph write [--object-dir <dir>] [--append]\n" \
@@ -82,6 +82,8 @@ static int graph_verify(int argc, const char **argv, const char *prefix,
 	static struct option builtin_commit_graph_verify_options[] = {
 		OPT_BOOL(0, "shallow", &opts.shallow,
 			 N_("if the commit-graph is split, only verify the tip file")),
+		OPT_BOOL(0, "ancestry", &opts.ancestry,
+			 N_("also verify the commit-graph ancestry store")),
 		OPT_BOOL(0, "progress", &opts.progress,
 			 N_("force progress reporting")),
 		OPT_END(),
@@ -133,6 +135,10 @@ static int graph_verify(int argc, const char **argv, const char *prefix,
 		return 1;
 
 	ret = verify_commit_graph(graph, flags);
+
+	if (!ret && opts.ancestry)
+		ret = verify_commit_graph_ancestry(the_repository, graph, flags);
+
 	free_commit_graph(graph);
 
 	if (incomplete_chain) {

@@ -72,6 +72,20 @@ static int gen_sort_key_cmp(const void *va, const void *vb)
 }
 
 /*
+ * Whether a store opens for g or a layer below it, so that readers can serve
+ * the commits it covers.
+ */
+static int ancestry_store_opens(struct repository *r, struct commit_graph *g)
+{
+	struct commit_graph_ancestry *store =
+		open_commit_graph_ancestry(r, g, NULL, NULL);
+	int opens = !!store;
+
+	free_commit_graph_ancestry(store);
+	return opens;
+}
+
+/*
  * Default checkpoint spacing K: every commit's ancestry vector is recoverable
  * within K walk-parent steps. A larger K makes the store smaller and the
  * deepest reconstruction slower. See commitGraph.ancestryCheckpointSpacing.
@@ -1677,7 +1691,9 @@ static const struct {
 };
 
 /*
- * Write the ancestry store of g, covering all of its commits. Returns -1 on
+ * Write the ancestry store of g, covering all of its commits, unless a store
+ * opens for g or a layer below it already: a graph layer written later gets
+ * no store, and the store below serves the commits it covers. Returns -1 on
  * failure, which never fails the commit graph write.
  */
 static int write_ancestry_store(struct odb_source *source,
@@ -1725,6 +1741,11 @@ static int write_ancestry_store(struct odb_source *source,
 	ctx.g = g;
 	ctx.num_commits = g->num_commits + g->num_commits_in_base;
 
+	if (ancestry_store_opens(r, g)) {
+		ret = 0;
+		goto cleanup;
+	}
+
 	/* Lock before building, so that concurrent writers build once. */
 	filename = get_split_graph_filename_ext(source, oid_to_hex(&g->oid),
 						"ancestry");
@@ -1732,6 +1753,11 @@ static int write_ancestry_store(struct odb_source *source,
 	if (ret) {
 		ctx.fallback_reason = ret == -2 ? ANCESTRY_WRITE_LOCK_HELD
 					      : ANCESTRY_WRITE_UNWRITABLE;
+		goto cleanup;
+	}
+	/* Another writer may have finished the store before we locked. */
+	if (ancestry_store_opens(r, g)) {
+		ret = 0;
 		goto cleanup;
 	}
 

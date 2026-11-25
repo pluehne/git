@@ -62,6 +62,14 @@ ancestry_exists () {
 	test -n "$(ancestry_file "$1")"
 }
 
+# ancestry_verify_fails <message>
+#
+# commit-graph verify --ancestry fails and reports <message>.
+ancestry_verify_fails () {
+	test_must_fail git commit-graph verify --ancestry 2>verify.err &&
+	test_grep "$1" verify.err
+}
+
 # ancestry_header [objdir]  -> sets AH_NUM AH_K AH_NFULL AH_NDELTA AH_NCK
 # AH_NUM_MERGE_DELTAS from the LAYR chunk and the index chunk sizes.
 ancestry_header () {
@@ -244,6 +252,40 @@ ancestry_fixup_checksum () {
 	cat "$f.body" "$f.ck" >"$f.tmp" &&
 	mv -f "$f.tmp" "$f" &&
 	rm -f "$f.body" "$f.ck"
+}
+
+# ancestry_truncate <length> [objdir]
+ancestry_truncate () {
+	f=$(ancestry_file "$2") &&
+	test_copy_bytes "$1" <"$f" >"$f.tmp" &&
+	mv -f "$f.tmp" "$f"
+}
+
+# ancestry_corrupt <chunk> <offset> <hexbytes>
+#
+# Overwrite bytes in a chunk of the tip store like corrupt_chunk_file, then
+# refresh the checksum so that verify reaches its structural checks.
+ancestry_corrupt () {
+	corrupt_chunk_file "$(ancestry_file)" "$@" &&
+	ancestry_fixup_checksum
+}
+
+# ancestry_shift_base <delta> [objdir]
+#
+# Move the store <delta> commits up, as if it were built on a store below it:
+# raise its base commit count and the end of its last walk, so that only the
+# base commit count tells.
+ancestry_shift_base () {
+	ancestry_widths "$2" &&
+	_num=$(ancestry_layer_field 0 4 "$2") &&
+	_base=$(( $(ancestry_layer_field 4 4 "$2") + $1 )) &&
+	ancestry_mutate $(( $(ancestry_chunk_offset LAYR "$2") +
+			    $(test_oid rawsz) + 4 )) \
+		"$(printf "%08x" "$_base")" "$2" &&
+	_nj=$(( $(ancestry_chunk_size JUMP "$2") * 8 / (2 * A_PB) )) &&
+	ancestry_bits_set JUMP $(( 2 * (_nj - 1) )) "$A_PB" \
+		$(( _base + _num - 1 )) "$2" &&
+	ancestry_fixup_checksum "$2"
 }
 
 # --- topology builders (shared minimal DAGs) ---------------------------

@@ -17,7 +17,7 @@ struct repository;
  * by summing per-chain minima. See
  * Documentation/gitformat-commit-graph-ancestry.adoc for the format.
  *
- * This header holds what the ancestry vector helpers (commit-graph-ancestry.c)
+ * This header holds what the reader and queries (commit-graph-ancestry.c)
  * and the builder and writer (commit-graph-ancestry-write.c) share.
  */
 #define GRAPH_ANCESTRY_SIGNATURE 0x4347414e /* "CGAN" */
@@ -65,6 +65,15 @@ struct repository;
 #define GRAPH_ANCESTRY_FULL_HEADER 4	/* entry count */
 #define GRAPH_ANCESTRY_DELTA_HEADER 8	/* entry count, base */
 
+/* Field `i` of a column of `bits`-bit fields, packed from the high bit down. */
+static inline uint64_t ancestry_get_bits(const unsigned char *p, uint64_t i,
+					 unsigned bits)
+{
+	uint64_t off = i * bits;
+
+	return get_be64(p + (off >> 3)) << (off & 7) >> (64 - bits);
+}
+
 static inline size_t ancestry_bits_size(uint32_t n, unsigned bits)
 {
 	return DIV_ROUND_UP((uint64_t)n * bits, 8);
@@ -75,6 +84,8 @@ static inline uint64_t ancestry_none(unsigned bits)
 {
 	return (1ull << bits) - 1;
 }
+
+struct commit_graph_ancestry;
 
 /* A sparse ancestry vector: chain ID -> highest reachable position, sorted. */
 struct ancestry_vec {
@@ -192,6 +203,104 @@ static inline uint32_t anchored_get(const struct anchored_vec *v, uint32_t k)
 	return val;
 }
 
+/*
+ * A mapped, validated ancestry file. See
+ * Documentation/gitformat-commit-graph-ancestry.adoc for its chunks.
+ */
+struct commit_graph_ancestry {
+	void *map;			/* mmap base, or NULL */
+	size_t map_size;
+	const unsigned char *walk;	/* walk index per position */
+	/* packed chain entries in walk order */
+	const unsigned char *chain;
+	/* (walk index, walk parent's walk index) per path end */
+	const unsigned char *jumps;
+	uint32_t num_jumps;
+	unsigned pos_bits;		/* bits per position or count */
+	unsigned chain_bits;		/* bits per CHAIN entry */
+	unsigned chain_pos_bits;	/* bits of a chain position */
+	const unsigned char *count;	/* ancestor count per slot */
+	const unsigned char *created_chains;	/* end per created chain */
+	const unsigned char *chain_positions;	/* positions per slot */
+	/* (walk index, end offset) per entry, then the entries' data */
+	const unsigned char *full_index, *full_data;
+	size_t full_data_size;
+	uint32_t num_full;
+	const unsigned char *delta_index, *delta_data;	/* NULL if absent */
+	size_t delta_data_size;
+	uint32_t num_delta;
+	const unsigned char *merge_delta_index;
+	const unsigned char *merge_delta_data;
+	size_t merge_delta_data_size;
+	/* the commits of its graph layer and of all layers below */
+	uint32_t num_commits;
+	uint32_t num_checkpoints;	/* FULL and DELTA */
+	uint32_t num_merge_deltas;
+	uint32_t num_created_chains;
+	uint64_t max_pairs;		/* pairs a walk gathers at most */
+	unsigned failed:1;
+};
+
+/* The end slot of CREATED entry `i`. */
+static inline uint32_t ancestry_created_end(
+	const struct commit_graph_ancestry *store, uint32_t i)
+{
+	return get_be32(store->created_chains +
+			st_mult(GRAPH_ANCESTRY_CREATED_WIDTH, i));
+}
+
+/* A (chain id, latest) pair collected from a reconstruction path. */
+struct ancestry_pair {
+	uint32_t key, val;
+};
+
+/* Why a walk stopped, see ancestry_gather(). */
+enum ancestry_stop {
+	ANCESTRY_STOP_ROOT,		/* after a root */
+	ANCESTRY_STOP_CHECKPOINT,	/* at a checkpoint */
+};
+
+struct ancestry_gather {
+	struct ancestry_pair *pairs;
+	size_t nr, alloc;
+	/* the FULL checkpoint that a checkpoint stop resolves to */
+	const unsigned char *root, *root_end;
+};
+
+/*
+ * Why an ancestry file did not open, which readers trace as "open-failed"
+ * and verify reports.
+ */
+enum ancestry_open_reason {
+	ANCESTRY_OPEN_NONE = 0,	/* opened, or no layer has a file */
+	ANCESTRY_OPEN_CANNOT_OPEN,
+	ANCESTRY_OPEN_TOO_SMALL,
+	ANCESTRY_OPEN_SIGNATURE,
+	ANCESTRY_OPEN_VERSION,
+	ANCESTRY_OPEN_HASH_VERSION,
+	ANCESTRY_OPEN_RESERVED,
+	ANCESTRY_OPEN_CHUNK_LOOKUP,
+	ANCESTRY_OPEN_LAYER,
+	ANCESTRY_OPEN_STALE,
+	ANCESTRY_OPEN_WIDTHS,
+	ANCESTRY_OPEN_BASE,
+	ANCESTRY_OPEN_CHUNK_SIZE,
+	ANCESTRY_OPEN_PATH_END,
+};
+
+/* The name that trace2 shows for `reason`. */
+const char *ancestry_open_reason_name(enum ancestry_open_reason reason);
+
+/*
+ * Open the ancestry store of g: the file of the topmost layer that has one,
+ * which covers that layer and all layers below it. Sets *layer, if given, to
+ * that layer. Returns NULL when no layer has a file, or when the file does
+ * not open, and then sets *reason, if given, to why (ANCESTRY_OPEN_NONE for
+ * the former).
+ */
+struct commit_graph_ancestry *open_commit_graph_ancestry(
+	struct repository *r, struct commit_graph *g,
+	struct commit_graph **layer, enum ancestry_open_reason *reason);
 struct ancestry_vec *ancestry_vec_dup(const struct ancestry_vec *src);
 void ancestry_vec_max_into(struct ancestry_vec *dst,
 			   const struct ancestry_vec *src,

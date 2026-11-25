@@ -9,7 +9,7 @@ git-commit-graph - Write and verify Git commit-graph files
 SYNOPSIS
 --------
 [verse]
-'git commit-graph verify' [--object-dir <dir>] [--shallow] [--[no-]progress]
+'git commit-graph verify' [--object-dir <dir>] [--shallow] [--ancestry] [--[no-]progress]
 'git commit-graph write' [--object-dir <dir>] [--append]
 			[--split[=<strategy>]] [--reachable | --stdin-packs | --stdin-commits]
 			[--changed-paths] [--[no-]ancestry] [--[no-]max-new-filters <n>] [--[no-]progress]
@@ -78,10 +78,15 @@ commit-graph, which can answer merge-base queries without walking
 history; see
 linkgit:gitformat-commit-graph-ancestry[5]. The store requires corrected
 commit dates (`commitGraph.generationVersion=2`, the default) and favors
-the commits that `HEAD`, branches, and tags reach. Each write builds
-the store of the top layer of the commit-graph, which covers all of its
-layers; the stores of the layers below are kept as long as their layers
-are.
+the commits that `HEAD`, branches, and tags reach. Existing stores are
+kept as long as their layers are; to rebuild them under new settings,
+remove the `*.ancestry` files next to the commit-graph and write again.
+A store is written only when no layer of the commit-graph has one, and
+then covers all of its layers. Layers written later on top of a store
+get none: the store keeps answering for the commits it covers, and
+queries about the commits of the newer layers walk, until a write
+replaces the layers that the store belongs to, as `--split=replace`
+does.
 Like the commit-graph layers themselves, layers that come from an
 alternate object directory come with that directory's stores, and are
 not given stores of this repository's own.
@@ -130,6 +135,11 @@ database. Used to check for corrupted data.
 +
 With the `--shallow` option, only check the tip commit-graph file in
 a chain of split commit-graphs.
++
+With the `--ancestry` option, also verify the ancestry store of the
+commit-graph. When the top layers have no store, the store below them
+is verified instead. The store covers its commit-graph layer and all
+layers below it, and is checked whole even with `--shallow`.
 
 
 EXAMPLES
