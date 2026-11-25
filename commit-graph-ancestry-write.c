@@ -761,7 +761,9 @@ static int ancestry_fold_other_parents(struct ancestry_write_context *ctx,
 		other_entry = ancestry_frontier_parent(ctx, other);
 		if (!other_entry)
 			return -1;
-		anchored_max_into(v, &other_entry->v, merge_delta, vsum);
+		if (other_entry->v.patch)
+			anchored_max_into(v, &other_entry->v, merge_delta,
+					  vsum);
 	}
 	return 0;
 }
@@ -1347,8 +1349,19 @@ static int ancestry_build_vectors(struct ancestry_write_context *ctx)
 			if (is_checkpoint)
 				depth = 0;
 
-			/* Copy the walk parent's vector, and fold in the others. */
-			anchored_dup(&v, &parent_entry->v);
+			/*
+			 * Steal the walk parent's vector from its last child,
+			 * else copy it, and fold in the other parents. Folding
+			 * may move parent_entry.
+			 */
+			if (children_left[walk_parent] == 1 &&
+			    parent_entry->v.patch &&
+			    parent_entry->v.patch->refcnt == 1) {
+				v = parent_entry->v;
+				memset(&parent_entry->v, 0, sizeof(v));
+			} else {
+				anchored_dup(&v, &parent_entry->v);
+			}
 			vsum = count[walk_parent];
 			if (is_merge && !is_checkpoint)
 				merge_delta = ancestry_vec_new();
