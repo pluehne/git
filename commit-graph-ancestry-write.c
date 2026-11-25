@@ -214,9 +214,12 @@ static void ancestry_vec_encode_buf(struct strbuf *sb,
 /*
  * During a build, a vector is a shared, immutable anchor, the vector of its
  * nearest checkpoint, plus a small patch of entries above it, so that copies
- * cost the size of the patch rather than the width. Before its first
- * checkpoint, a vector has no anchor.
+ * and folds cost the size of the patch rather than the width. Before its first
+ * checkpoint, a vector has no anchor. A reconstructed base vector whose patch
+ * is longer than this is flattened into a new anchor.
  */
+#define GRAPH_ANCESTRY_PATCH_CAP 2048
+
 static void anchored_release(struct anchored_vec *v)
 {
 	ancestry_vec_unref(v->patch);
@@ -370,11 +373,12 @@ static int ancestry_fold_bounded(const struct commit_graph_ancestry *store,
 				 uint32_t pos, struct anchored_vec *v,
 				 struct ancestry_vec *merge_delta,
 				 uint64_t *sum, struct ancestry_cache *cache,
-				 kh_base_vectors_t *base_vectors);
+				 kh_base_vectors_t *base_vectors,
+				 uint32_t *flattened);
 static int ancestry_reconstruct_anchored(
 	const struct commit_graph_ancestry *store, uint32_t w,
 	struct ancestry_cache *cache, kh_base_vectors_t *base_vectors,
-	struct anchored_vec *out);
+	uint32_t *flattened, struct anchored_vec *out);
 
 /*
  * Set tip[k] to the highest position on chain k, for chains 0 to nr - 1, from
@@ -479,6 +483,7 @@ struct ancestry_frontier {
 struct ancestry_build {
 	struct ancestry_cache *base_cache;	/* reconstructed base vectors */
 	kh_base_vectors_t *base_vectors;	/* base vectors by walk index */
+	uint32_t flattened;			/* base vectors flattened */
 	struct ancestry_frontier frontier;
 
 	struct ancestry_checkpoint *checkpoints;	/* in build order */
@@ -675,7 +680,8 @@ static void ancestry_frontier_release(struct ancestry_frontier *f)
 
 /*
  * The frontier entry of parent position pos. A base-layer parent is
- * reconstructed on first use. Returns NULL on a malformed base store.
+ * reconstructed on first use, and a wide one becomes its children's anchor.
+ * Returns NULL on a malformed base store.
  */
 static struct ancestry_frontier_entry *ancestry_frontier_parent(
 	struct ancestry_write_context *ctx, uint32_t pos)
@@ -690,7 +696,8 @@ static struct ancestry_frontier_entry *ancestry_frontier_parent(
 		BUG("parent %"PRIu32" is not on the frontier", pos);
 	if (ancestry_reconstruct_anchored(
 		    ctx->base_store, ancestry_walk_of(ctx->base_store, pos),
-		    ctx->build.base_cache, ctx->build.base_vectors, &v))
+		    ctx->build.base_cache, ctx->build.base_vectors,
+		    &ctx->build.flattened, &v))
 		return NULL;
 	e = ancestry_frontier_add(&ctx->build.frontier, pos);
 	e->v = v;
@@ -730,7 +737,8 @@ static int ancestry_fold_other_parents(struct ancestry_write_context *ctx,
 			if (ancestry_fold_bounded(ctx->base_store, other, v,
 						  merge_delta, vsum,
 						  ctx->build.base_cache,
-						  ctx->build.base_vectors))
+						  ctx->build.base_vectors,
+						  &ctx->build.flattened))
 				return -1;
 			continue;
 		}
@@ -2050,6 +2058,9 @@ static int ancestry_write_layer(struct ancestry_write_context *ctx)
 	ret = ancestry_build_vectors(ctx);
 	stop_progress(&ctx->progress);
 	trace2_region_leave("ancestry", "vectors", ctx->r);
+	if (ctx->build.flattened)
+		trace2_data_intmax("ancestry", ctx->r, "flattened-vectors",
+				   ctx->build.flattened);
 	if (!ret)
 		ret = ancestry_walk_order(ctx);
 	/* The remaining phases need only positions. */
@@ -2591,7 +2602,8 @@ static int ancestry_fold_bounded(const struct commit_graph_ancestry *store,
 				 uint32_t pos, struct anchored_vec *v,
 				 struct ancestry_vec *merge_delta,
 				 uint64_t *sum, struct ancestry_cache *cache,
-				 kh_base_vectors_t *base_vectors)
+				 kh_base_vectors_t *base_vectors,
+				 uint32_t *flattened)
 {
 	struct ancestry_gather g = { 0 };
 	struct anchored_vec gathered = { 0 }, rest = { 0 };
@@ -2606,7 +2618,8 @@ static int ancestry_fold_bounded(const struct commit_graph_ancestry *store,
 	case ANCESTRY_STOP_BASE_VECTOR:
 	case ANCESTRY_STOP_CHECKPOINT:
 		if (ancestry_reconstruct_anchored(store, g.at, cache,
-						  base_vectors, &rest))
+						  base_vectors, flattened,
+						  &rest))
 			goto out;
 		break;
 	default:
@@ -2636,7 +2649,7 @@ out:
 static int ancestry_reconstruct_anchored(
 	const struct commit_graph_ancestry *store, uint32_t w,
 	struct ancestry_cache *cache, kh_base_vectors_t *base_vectors,
-	struct anchored_vec *out)
+	uint32_t *flattened, struct anchored_vec *out)
 {
 	struct ancestry_gather g = { 0 };
 	struct ancestry_vec *anchor = NULL, *above = NULL, *kept = NULL;
@@ -2688,6 +2701,30 @@ static int ancestry_reconstruct_anchored(
 	kept = ancestry_vec_coalesce_pairs(g.pairs, g.nr);
 	if (above)
 		ancestry_vec_max_into(kept, above, NULL, NULL);
+
+	/*
+	 * Every copy and fold of a vector with this many entries above its
+	 * anchor would pay for all of them; flatten them here, once, into an
+	 * anchor of this commit's own that later walks through it share.
+	 */
+	if (anchor && kept->nr > GRAPH_ANCESTRY_PATCH_CAP) {
+		struct anchored_vec tmp = { anchor, kept };
+		struct ancestry_vec *flat = anchored_materialize(&tmp);
+		uint32_t chain, cpos;
+
+		if (!ancestry_walk_entry(store, w, &chain, &cpos, NULL)) {
+			ancestry_vec_unref(flat);
+			goto malformed;
+		}
+		ancestry_vec_unref(anchor);
+		ancestry_vec_unref(kept);
+		anchor = flat;
+		kept = ancestry_vec_new();
+		anchor_chain = chain;
+		anchor_pos = cpos;
+		ancestry_cache_put(cache, w, ancestry_vec_ref(anchor));
+		(*flattened)++;
+	}
 
 	it = kh_put_base_vectors(base_vectors, w, &added);
 	if (added) {

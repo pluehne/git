@@ -926,6 +926,66 @@ setup_merge_deltas () {
 	)
 }
 
+# wide_merges <prefix> <count> <group> <time>  -> a fast-import stream of
+# <count> commits off main, each on its own branch, merged into main <group>
+# at a time
+wide_merges () {
+	awk -v p="$1" -v n="$2" -v g="$3" -v t="$4" 'BEGIN {
+		for (i = 1; i <= n; i++)
+			printf "commit refs/heads/%s%d\nmark :%d\ncommitter C <c@example.com> %d +0000\ndata 1\nb\nfrom refs/heads/main^0\n", p, i, i, t + i
+		for (k = 0; k < n; k += g) {
+			printf "commit refs/heads/main\ncommitter C <c@example.com> %d +0000\ndata 1\nm\n", t + n + k
+			if (!k)
+				printf "from refs/heads/main^0\n"
+			for (j = k + 1; j <= k + g && j <= n; j++)
+				printf "merge :%d\n", j
+		}
+	}'
+}
+
+# wide_line <branch> <count>  -> <count> commits on top of main, as <branch>
+wide_line () {
+	_tip=$(git rev-parse main) &&
+	for _i in $(test_seq $2)
+	do
+		_tip=$(git commit-tree -p $_tip -m "$1 $_i" main^{tree}) || return 1
+	done &&
+	git update-ref refs/heads/$1 $_tip
+}
+
+test_expect_success 'wide base vectors are flattened in live layers and appends' '
+	git init wide &&
+	(
+		cd wide &&
+		git config commitGraph.ancestryCheckpointSpacing 8 &&
+		test_commit_bulk 9 &&
+		git branch -M main &&
+		# Past the checkpoint at the ninth commit, the sixth merge holds
+		# more than 2,048 chains above it.
+		wide_merges b 2100 350 1200000000 | git fast-import --quiet &&
+		wide_line tail 25 &&
+		git commit-graph write --reachable --split --ancestry --no-progress &&
+		# A live layer over the merge reconstructs its vector and
+		# flattens it, ...
+		live=$(git commit-tree -p main -m live main^{tree}) &&
+		ancestry_two_modes --kind=count rev-list --count $live &&
+		ancestry_live_fired two-modes.tr &&
+		test_grep "\"key\":\"flattened-vectors\",\"value\":\"[1-9]" two-modes.tr &&
+		# ... and so does an append.
+		wide_merges c 8 4 1300000000 | git fast-import --quiet &&
+		wide_line main 8 &&
+		GIT_TRACE2_EVENT="$PWD/append.tr" git commit-graph write \
+			--reachable --split=no-merge --ancestry --no-progress &&
+		test_grep "\"key\":\"delta-build\"" append.tr &&
+		test_grep "\"key\":\"flattened-vectors\",\"value\":\"[1-9]" append.tr &&
+		test_line_count = 2 .git/objects/info/commit-graphs/commit-graph-chain &&
+		GIT_TEST_COMMIT_GRAPH_ANCESTRY_RECONSTRUCT=1 git commit-graph verify --ancestry &&
+		assert_ab_equiv main refs/heads/ &&
+		assert_lr_equiv b1 c1 &&
+		ancestry_two_modes --kind=merge_base merge-base --all c1 b2100
+	)
+'
+
 test_expect_success 'the store carries checkpoint and merge-delta chunks' '
 	setup_merge_deltas md &&
 	(
