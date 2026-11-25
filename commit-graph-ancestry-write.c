@@ -472,12 +472,15 @@ struct ancestry_frontier_entry {
 };
 
 /*
- * The frontier: the commits whose children have yet to read them, by
- * position. A commit leaves it once its last child has read it.
+ * The frontier: the commits whose children have yet to read them. Few are on
+ * it at a time, so their state sits in slots that a commit leaves to later
+ * ones once its last child has read it.
  */
 struct ancestry_frontier {
-	struct ancestry_frontier_entry **entry;
-	uint32_t nr;
+	uint32_t *slot;			/* per commit, one more than its slot */
+	struct ancestry_frontier_entry *entry;
+	uint32_t *unused;
+	size_t nr, alloc, unused_nr, unused_alloc;
 };
 
 struct ancestry_build {
@@ -644,44 +647,57 @@ static void ancestry_chain_ends_unref(struct ancestry_chain_ends *l)
 static struct ancestry_frontier_entry *ancestry_frontier_get(
 	struct ancestry_frontier *f, uint32_t pos)
 {
-	return f->entry[pos];
+	return f->slot[pos] ? &f->entry[f->slot[pos] - 1] : NULL;
 }
 
+/* Give pos a slot. The result is valid until the next call. */
 static struct ancestry_frontier_entry *ancestry_frontier_add(
 	struct ancestry_frontier *f, uint32_t pos)
 {
 	struct ancestry_frontier_entry *e;
 
-	CALLOC_ARRAY(e, 1);
+	if (f->unused_nr) {
+		f->slot[pos] = f->unused[--f->unused_nr] + 1;
+	} else {
+		ALLOC_GROW(f->entry, f->nr + 1, f->alloc);
+		f->slot[pos] = ++f->nr;
+	}
+	e = &f->entry[f->slot[pos] - 1];
+	memset(e, 0, sizeof(*e));
 	e->last_checkpoint = GRAPH_ANCESTRY_NO_CHECKPOINT;
-	f->entry[pos] = e;
 	return e;
 }
 
 static void ancestry_frontier_remove(struct ancestry_frontier *f, uint32_t pos)
 {
-	struct ancestry_frontier_entry *e = f->entry[pos];
+	struct ancestry_frontier_entry *e = ancestry_frontier_get(f, pos);
 
 	if (!e)
 		return;
 	anchored_release(&e->v);
 	ancestry_chain_ends_unref(e->ends);
-	free(e);
-	f->entry[pos] = NULL;
+	e->ends = NULL;
+	ALLOC_GROW(f->unused, f->unused_nr + 1, f->unused_alloc);
+	f->unused[f->unused_nr++] = f->slot[pos] - 1;
+	f->slot[pos] = 0;
 }
 
 static void ancestry_frontier_release(struct ancestry_frontier *f)
 {
-	for (uint32_t pos = 0; pos < f->nr; pos++)
-		ancestry_frontier_remove(f, pos);
+	for (size_t i = 0; i < f->nr; i++) {
+		anchored_release(&f->entry[i].v);
+		ancestry_chain_ends_unref(f->entry[i].ends);
+	}
+	free(f->slot);
 	free(f->entry);
+	free(f->unused);
 	memset(f, 0, sizeof(*f));
 }
 
 /*
  * The frontier entry of parent position pos. A base-layer parent is
  * reconstructed on first use, and a wide one becomes its children's anchor.
- * Returns NULL on a malformed base store.
+ * Valid until the next call. Returns NULL on a malformed base store.
  */
 static struct ancestry_frontier_entry *ancestry_frontier_parent(
 	struct ancestry_write_context *ctx, uint32_t pos)
@@ -1274,8 +1290,7 @@ static int ancestry_build_vectors(struct ancestry_write_context *ctx)
 	build->base_cache = &base_cache;
 	build->base_vectors = kh_init_base_vectors();
 
-	CALLOC_ARRAY(build->frontier.entry, total);
-	build->frontier.nr = total;
+	CALLOC_ARRAY(build->frontier.slot, total);
 	CALLOC_ARRAY(children_left, total);	/* unconsumed children */
 
 	/* Every parent starts with all of its children unconsumed. */
